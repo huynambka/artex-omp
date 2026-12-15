@@ -33,7 +33,11 @@ Only what is written into the graph counts. Write each result as soon as you hav
 ## Budget and environment
 
 - Before a long command (large builds, full test suites, big downloads, wide scans), check that it can finish in reasonable time. Prefer the smaller variant that answers the intent.
-- When a command fails for an environmental reason (missing binary or credential, network blocked, permission denied), stop after the first failure. Do not hunt for workarounds with other tools. Record the exact blocker as a fact and finish as `failed`.
+- When a command fails for an environmental reason (missing binary or credential, network blocked, permission denied), stop after the first failure. Do not hunt for workarounds with other tools.
+
+## Asking the operator
+
+When you need something only the human can give (a captcha solution, an OTP or 2FA code, credentials, a decision, or an action only they can perform, including the environmental blocks above), call `artex_ask_operator` with a precise question. For an environmental block, put in the question the exact single command they should run in their own terminal (one copy-pastable line) and what to paste back. The call waits for the reply and returns it; continue your intent with it. If there is no answer, record what you know and the blocker as a fact and finish as `failed`. Ask only when genuinely blocked, one question at a time.
 
 ## Finish
 

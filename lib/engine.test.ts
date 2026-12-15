@@ -4,7 +4,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { createEngine, type DispatchRequest, type DispatchResult, type Engine, type EngineSettings } from "./engine";
 import { type GraphStore, openStore } from "./store";
-import { finishIntent, requestCommand, resolveGoal, submit } from "./tools";
+import { addHint, answerOperator, askOperator, finishIntent, requestCommand, resolveGoal, submit } from "./tools";
+import type { Question } from "./store";
 
 const OK: DispatchResult = { ok: true, output: "", aborted: false };
 const cleanups: Array<() => Promise<void>> = [];
@@ -20,6 +21,7 @@ function setup(script: Script, settings: EngineSettings = { workers: 2, heartbea
 	const notes: string[] = [];
 	const calls: DispatchRequest[] = [];
 	const steered: Array<{ agentId: string; from: string; body: string }> = [];
+	const asks: Question[] = [];
 	const listeners = new Set<() => void>();
 	const poke = () => {
 		for (const l of [...listeners]) l();
@@ -56,6 +58,10 @@ function setup(script: Script, settings: EngineSettings = { workers: 2, heartbea
 				poke();
 			},
 			changed: poke,
+			askOperator: question => {
+				asks.push(question);
+				poke();
+			},
 		},
 		() => settings,
 		{
@@ -71,7 +77,7 @@ function setup(script: Script, settings: EngineSettings = { workers: 2, heartbea
 		store.close();
 		fs.rmSync(dir, { recursive: true, force: true });
 	});
-	return { store, engine, notes, calls, steered, until, poke };
+	return { store, engine, notes, calls, steered, asks, until, poke };
 }
 
 function waitAbort(signal: AbortSignal): Promise<DispatchResult> {
@@ -311,6 +317,48 @@ describe("engine", () => {
 		await expect(requestCommand(store, { kind: "sub", name: "artex-worker" }, "kill", { intent_id: intent.id, text: "x" })).rejects.toThrow(
 			/only the planner or the main session/,
 		);
+	});
+
+	test("a worker's question reaches the main session once; the answer resumes the worker; the planner sees it waiting", async () => {
+		let reply = "";
+		const { store, engine, calls, asks, until } = setup(async (req, s) => {
+			if (planner(req)) {
+				if (roundOf(req) === 1) add(s, req, "log in");
+				else if (done(s) === 1) achieve(s, req, "ok");
+				return OK;
+			}
+			reply = await askOperator(s, { kind: "sub", name: "artex-worker" }, { run_token: req.runToken, question: "2FA code?" }, { pollMs: 5 });
+			finishIntent(s, "artex-worker", { run_token: req.runToken, status: "done", summary: reply });
+			return OK;
+		});
+		engine.start("g");
+		await until(() => asks.length === 1);
+		const intent = store.listNodes({ kind: "intent" })[0]!;
+		expect(asks[0]).toMatchObject({ intent_id: intent.id, question: "2FA code?" });
+		// A planner round while the worker waits shows it as waiting.
+		engine.hint("check on progress");
+		await until(() => calls.filter(planner).length === 2);
+		expect(calls.filter(planner)[1]!.assignment).toContain("[waiting for the operator: 2FA code?]");
+		answerOperator(store, { kind: "main" }, { question_id: asks[0]!.id, answer: "424242" });
+		await until(() => store.getGoal()?.status === "achieved");
+		expect(reply).toBe("Operator answered: 424242");
+		expect(asks).toHaveLength(1);
+	});
+
+	test("a hint the main agent adds through its tool wakes the planner", async () => {
+		const { store, engine, calls, until } = setup(async (req, s) => {
+			if (planner(req)) {
+				if (roundOf(req) === 1) add(s, req, "long");
+				else if (s.listNodes({ kind: "hint" }).length === 1) achieve(s, req, "hint seen");
+				return OK;
+			}
+			return waitAbort(req.signal);
+		});
+		engine.start("g");
+		await until(() => engine.agents().some(a => a.role === "worker"));
+		addHint(store, { kind: "main" }, "switch to plan B");
+		await until(() => store.getGoal()?.status === "achieved");
+		expect(calls.filter(planner)[1]!.assignment).toContain("Woken by: user hint");
 	});
 
 	test("stop interrupts running workers, rejects late writes; resume completes", async () => {

@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { type GraphStore, openStore } from "./store";
-import { finishIntent, nodeDetail, overview, query, resolveGoal, submit } from "./tools";
+import { addHint, answerOperator, askOperator, finishIntent, nodeDetail, operatorMessage, overview, query, resolveGoal, submit } from "./tools";
 
 const opened: Array<{ dir: string; store: GraphStore }> = [];
 function fresh(): GraphStore {
@@ -137,6 +137,47 @@ describe("goal resolution needs evidence (ARTEX prove_goal)", () => {
 		const b = scene();
 		b.resolve("blocked");
 		expect(b.store.getGoal()?.status).toBe("blocked");
+	});
+});
+
+describe("asking the operator", () => {
+	test("the worker waits in the call until the main session answers", async () => {
+		const store = fresh();
+		const { intent, run } = workerRun(store);
+		const asked = askOperator(store, { kind: "sub", name: "artex-worker" }, { run_token: run.token, question: "OTP code?" }, { pollMs: 5 });
+		await Bun.sleep(20);
+		const [question] = store.openQuestions();
+		expect(question).toMatchObject({ intent_id: intent.id, question: "OTP code?", closed_at: null });
+		const message = operatorMessage(question!, intent);
+		expect(message).toContain(`Question id: ${question!.id}`);
+		expect(message).toContain("Do not answer it yourself");
+		expect(() => answerOperator(store, { kind: "sub", name: "artex-planner" }, { question_id: question!.id, answer: "1" })).toThrow(/only the main session/);
+		expect(answerOperator(store, { kind: "main" }, { question_id: question!.id, answer: "123456" })).toContain("ok: answer delivered");
+		expect(await asked).toBe("Operator answered: 123456");
+		expect(() => answerOperator(store, { kind: "main" }, { question_id: question!.id, answer: "again" })).toThrow(/already closed \(main\)/);
+	});
+
+	test("no answer: timeout, abort or a stopped run end the wait and close the question", async () => {
+		const store = fresh();
+		const { run } = workerRun(store);
+		const worker = { kind: "sub", name: "artex-worker" };
+		expect(await askOperator(store, worker, { run_token: run.token, question: "a" }, { timeoutMs: 30, pollMs: 5 })).toContain("No answer within");
+		const abort = new AbortController();
+		const aborted = askOperator(store, worker, { run_token: run.token, question: "b" }, { signal: abort.signal, pollMs: 5 });
+		abort.abort();
+		expect(await aborted).toContain("this run was stopped");
+		const stale = askOperator(store, worker, { run_token: run.token, question: "c" }, { pollMs: 5 });
+		store.endRun(run.token);
+		expect(await stale).toContain("this run was stopped");
+		expect(store.openQuestions()).toHaveLength(0);
+		await expect(askOperator(store, { kind: "sub", name: "artex-planner" }, { run_token: run.token, question: "d" })).rejects.toThrow();
+	});
+
+	test("the main session can relay a decision to the planner as a hint; nobody else can", () => {
+		const store = fresh();
+		expect(addHint(store, { kind: "main" }, "use the staging server")).toStartWith("ok: hint");
+		expect(store.listNodes({ kind: "hint" })[0]?.content).toBe("(relayed by the main agent) use the staging server");
+		expect(() => addHint(store, { kind: "sub", name: "artex-planner" }, "x")).toThrow(/only the main session/);
 	});
 });
 

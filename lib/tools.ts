@@ -2,6 +2,7 @@ import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import {
 	ArtexError,
 	type CommandKind,
+	type Question,
 	type GraphNode,
 	type GraphStore,
 	type IntentStatus,
@@ -361,6 +362,87 @@ export async function requestCommand(
 	return "queued: the engine has not carried it out yet";
 }
 
+export const ASK_TIMEOUT_MS = 30 * 60_000;
+const ASK_POLL_MS = 500;
+
+/**
+ * ARTEX ask_operator: the worker asks and waits inside the tool call (its run stays alive, no progress lost)
+ * until the main session answers, the run ends, or the timeout passes.
+ */
+export async function askOperator(
+	store: GraphStore,
+	caller: Caller,
+	params: { run_token: string; question: string },
+	opts: { signal?: AbortSignal; timeoutMs?: number; pollMs?: number } = {},
+): Promise<string> {
+	const run = requireRun(store, caller.name, params.run_token, "worker");
+	if (!run.intent_id) throw new ArtexError("run is not tied to an intent");
+	const text = params.question.trim();
+	if (!text) throw new ArtexError("question is required");
+	const question = store.addQuestion(run.intent_id, run.agent_id, text);
+	const deadline = Date.now() + (opts.timeoutMs ?? ASK_TIMEOUT_MS);
+	for (;;) {
+		const current = store.getQuestion(question.id);
+		if (!current) return "No answer: the goal was removed. Stop.";
+		if (current.closed_at !== null) {
+			if (current.closed_by === "main") return `Operator answered: ${current.answer ?? ""}`;
+			return `No answer (${current.closed_by}). Record what you know as facts and finish.`;
+		}
+		if (opts.signal?.aborted || !store.activeRun(params.run_token)) {
+			store.closeQuestion(question.id, "cancelled", null);
+			return "No answer: this run was stopped. Stop.";
+		}
+		if (Date.now() >= deadline) {
+			store.closeQuestion(question.id, "timeout", null);
+			return `No answer within ${Math.round((opts.timeoutMs ?? ASK_TIMEOUT_MS) / 60_000)} minutes. Record what you know as facts and finish as failed with what blocked you.`;
+		}
+		await Bun.sleep(opts.pollMs ?? ASK_POLL_MS);
+	}
+}
+
+function requireMain(caller: Caller, what: string): void {
+	if (caller.kind !== "main") throw new ArtexError(`only the main session may ${what} (agent: ${caller.name ?? "unknown"})`);
+}
+
+/** The main session passes the operator's reply to the waiting worker. */
+export function answerOperator(store: GraphStore, caller: Caller, params: { question_id: string; answer: string }): string {
+	requireMain(caller, "answer operator questions");
+	const question = store.getQuestion(params.question_id);
+	if (!question || question.goal_id !== store.getGoal()?.id) throw new ArtexError(`no question ${params.question_id} in the current goal`);
+	const answer = params.answer.trim();
+	if (!answer) throw new ArtexError("answer is required");
+	if (!store.closeQuestion(question.id, "main", answer)) throw new ArtexError(`question ${question.id} is already closed (${question.closed_by})`);
+	return `ok: answer delivered to ${question.agent_id ?? "the worker"} (intent ${question.intent_id})`;
+}
+
+/** The main session relays a user decision to the planner as a hint. */
+export function addHint(store: GraphStore, caller: Caller, text: string): string {
+	requireMain(caller, "add hints");
+	const goalNode = store.goalNode();
+	if (!goalNode) throw new ArtexError("no goal.");
+	const content = text.trim();
+	if (!content) throw new ArtexError("text is required");
+	const node = store.addNode({ kind: "hint", author: "user", content: `(relayed by the main agent) ${content}` }, [
+		{ from: "$self", to: goalNode.id, kind: "informs" },
+	]);
+	return `ok: hint ${node.id}; the planner reads it in its next round`;
+}
+
+/** What the main agent is told when a worker asks the operator. */
+export function operatorMessage(question: Question, intent: GraphNode | undefined): string {
+	return [
+		`ARTEX: worker ${question.agent_id ?? "?"} (intent ${question.intent_id}${intent ? `: ${clip(intent.content, 200)}` : ""}) asks the operator:`,
+		"",
+		question.question,
+		"",
+		`Question id: ${question.id}. The worker is waiting.`,
+		"Ask the user this with the `ask` tool. Do not answer it yourself or guess the answer.",
+		"Then coordinate from their reply:",
+		"- artex_operator_answer(question_id, answer) passes the reply to the worker, which resumes with it;",
+		"- if the reply changes the plan, also artex_work_steer or artex_work_kill for that worker, and artex_add_hint to tell the planner.",
+	].join("\n");
+}
+
 export function registerGraphTools(pi: ExtensionAPI, getStore: (cwd: string) => GraphStore): void {
 	const z = pi.zod;
 	const text = (out: string) => ({ content: [{ type: "text" as const, text: out }] });
@@ -534,6 +616,45 @@ export function registerGraphTools(pi: ExtensionAPI, getStore: (cwd: string) => 
 		approval: "read",
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			return text(workerSearch(getStore(ctx.cwd), ctx.cwd, reader, params.q, params.limit));
+		},
+	});
+
+	pi.registerTool({
+		name: "artex_ask_operator",
+		label: "ARTEX ask operator",
+		description:
+			"Worker only: ask the human operator for input you cannot obtain yourself (a captcha solution, an OTP or 2FA code, credentials, a decision, or an action only they can perform). The main session asks the user; this call waits for the reply and returns it, so keep the same run going afterwards. Ask precisely and only when genuinely blocked. For an environmental block (missing binary or key, blocked network, permission denied), put in the question the exact single command the operator should run in their own terminal and what to paste back.",
+		parameters: z.object({ run_token: z.string(), question: z.string().min(1).max(MAX_CONTENT) }),
+		loadMode: "essential",
+		approval: "read",
+		async execute(_id, params, signal, _onUpdate, ctx) {
+			return text(await askOperator(getStore(ctx.cwd), ctx.agent ?? {}, params, { signal }));
+		},
+	});
+
+	pi.registerTool({
+		name: "artex_operator_answer",
+		label: "ARTEX answer operator question",
+		description:
+			"Main session only: pass the user's reply to an ARTEX worker waiting on artex_ask_operator. Ask the user first (ask tool); never invent the answer.",
+		parameters: z.object({ question_id: z.string(), answer: z.string().min(1).max(MAX_CONTENT) }),
+		loadMode: "essential",
+		approval: "write",
+		async execute(_id, params, _signal, _onUpdate, ctx) {
+			return text(answerOperator(getStore(ctx.cwd), ctx.agent ?? {}, params));
+		},
+	});
+
+	pi.registerTool({
+		name: "artex_add_hint",
+		label: "ARTEX add hint",
+		description:
+			"Main session only: relay a decision of the user to the ARTEX planner as a hint (the planner treats hints as user instructions and plans a new round soon).",
+		parameters: z.object({ text: z.string().min(1).max(MAX_CONTENT) }),
+		loadMode: "essential",
+		approval: "write",
+		async execute(_id, params, _signal, _onUpdate, ctx) {
+			return text(addHint(getStore(ctx.cwd), ctx.agent ?? {}, params.text));
 		},
 	});
 

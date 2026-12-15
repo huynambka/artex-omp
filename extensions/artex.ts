@@ -7,7 +7,7 @@ import { artexCompletions } from "../lib/completions";
 import { createDispatcher, createSteerer } from "../lib/dispatch";
 import { createEngine, type Engine } from "../lib/engine";
 import { ArtexError, type GraphStore, openStore } from "../lib/store";
-import { registerGraphTools } from "../lib/tools";
+import { operatorMessage, registerGraphTools } from "../lib/tools";
 import { TranscriptReader, transcriptDir, transcriptFile } from "../lib/transcript";
 import { showArtex } from "../lib/view";
 import { startWebServer, type WebServer } from "../lib/web";
@@ -84,7 +84,9 @@ export default function (pi: ExtensionAPI) {
 		if (!main) return;
 		const goal = main.store.getGoal();
 		const agents = main.engine.agents().length;
-		main.ctx.ui.setStatus("artex", goal ? `ARTEX ${goal.status} · ${agents} agent` : undefined);
+		const questions = goal ? main.store.openQuestions().length : 0;
+		const asking = questions ? ` · ${questions} question${questions === 1 ? "" : "s"} for you` : "";
+		main.ctx.ui.setStatus("artex", goal ? `ARTEX ${goal.status} · ${agents} agent${asking}` : undefined);
 		main.web?.changed();
 	};
 
@@ -103,6 +105,12 @@ export default function (pi: ExtensionAPI) {
 				{
 					notify: (msg, level) => state.ctx.ui.notify(msg, level),
 					changed: refreshStatus,
+					// Starts a main-agent turn when idle (queued after the current one otherwise): it asks the user and coordinates.
+					askOperator: (question, intent) =>
+						pi.sendMessage(
+							{ customType: "artex-question", content: operatorMessage(question, intent), display: true, attribution: "agent" },
+							{ triggerTurn: true, deliverAs: "followUp" },
+						),
 				},
 				() => {
 					const config = loadConfig(state.ctx.cwd);

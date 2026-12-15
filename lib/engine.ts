@@ -1,5 +1,5 @@
 import { maintainCold } from "./coldgraph";
-import { ArtexError, type Command, type GraphNode, type GraphStore, type Role } from "./store";
+import { ArtexError, type Command, type GraphNode, type GraphStore, type Question, type Role } from "./store";
 
 export interface DispatchRequest {
 	role: Role;
@@ -22,6 +22,8 @@ export type Steerer = (agentId: string, from: string, body: string) => Promise<s
 export interface EngineEvents {
 	notify(msg: string, level: "info" | "warning" | "error"): void;
 	changed(): void;
+	/** A worker asked the operator; the main session should ask the user and coordinate. */
+	askOperator?(question: Question, intent: GraphNode | undefined): void;
 }
 export interface AgentView {
 	id: string;
@@ -81,6 +83,8 @@ interface Launch {
 	planning: boolean;
 	rounds: number;
 	lastRoundAt: number;
+	/** Hints seen so far; one added outside `hint()` (the main agent's tool) wakes the planner on the next tick. */
+	hints: number;
 }
 
 const STEER_SENDER: Record<string, string> = { planner: "ArtexPlanner", main: "ArtexUser" };
@@ -130,6 +134,7 @@ class GoalEngine implements Engine {
 		const goalNode = this.#store.goalNode();
 		if (!goal || !goalNode) throw new ArtexError("no goal.");
 		this.#store.addNode({ kind: "hint", author: "user", content: text }, [{ from: "$self", to: goalNode.id, kind: "informs" }]);
+		if (this.#launch) this.#launch.hints++;
 		if (goal.status === "running") this.#wake("user hint");
 		else this.#events.notify(`ARTEX: hint saved; the goal is ${goal.status}.`, "info");
 		this.#events.changed();
@@ -228,6 +233,7 @@ class GoalEngine implements Engine {
 			planning: false,
 			rounds: 0,
 			lastRoundAt: Date.now(),
+			hints: this.#store.listNodes({ kind: "hint" }).length,
 		};
 		this.#launch = launch;
 		this.#plan(launch);
@@ -312,13 +318,15 @@ class GoalEngine implements Engine {
 		const pending = this.#store.listNodes({ kind: "intent", status: "pending" });
 		const now = Date.now();
 		const startedAt = new Map(Array.from(this.#agents.values(), a => [a.intentId, a.startedAt] as const));
+		const asking = new Map(this.#store.openQuestions().map(q => [q.intent_id, q.question] as const));
+		const waiting = (id: string) => (asking.has(id) ? ` [waiting for the operator: ${(asking.get(id) as string).replace(/\s+/g, " ").slice(0, 120)}]` : "");
 		const heartbeat = reasons.includes("heartbeat");
 		const assignment = [
 			`run_token: ${run.token}`,
 			`Goal: ${goal.prompt}`,
 			`Round ${launch.rounds}. Woken by: ${reasons.join("; ")}.`,
 			running.length
-				? `Running now (workers keep going while you plan):\n${running.map(n => `- ${n.id} (${duration(now - (startedAt.get(n.id) ?? now))}): ${n.content}`).join("\n")}`
+				? `Running now (workers keep going while you plan):\n${running.map(n => `- ${n.id} (${duration(now - (startedAt.get(n.id) ?? now))})${waiting(n.id)}: ${n.content}`).join("\n")}`
 				: "No intent is running.",
 			`Pending intents: ${pending.length}.`,
 			heartbeat
@@ -372,6 +380,7 @@ class GoalEngine implements Engine {
 				]);
 			}
 			this.#store.endRun(run.token, result.output || result.error || undefined);
+			for (const q of this.#store.openQuestions()) if (q.agent_id === id) this.#store.closeQuestion(q.id, "cancelled", null);
 			launch.workers.delete(intent.id);
 			const status = this.#store.getNode(intent.id)?.status ?? "gone";
 			this.#wake(`worker finished: intent ${intent.id} (${status})`, launch);
@@ -430,6 +439,17 @@ class GoalEngine implements Engine {
 		}
 		// Intents the planner adds mid-round start without waiting for the round to end.
 		this.#pump(launch);
+		for (const question of this.#store.openQuestions()) {
+			if (question.announced_at !== null) continue;
+			this.#store.markAnnounced(question.id);
+			this.#events.askOperator?.(question, this.#store.getNode(question.intent_id));
+			this.#events.changed();
+		}
+		const hints = this.#store.listNodes({ kind: "hint" }).length;
+		if (hints > launch.hints) {
+			launch.hints = hints;
+			this.#wake("user hint", launch);
+		}
 		const heartbeatMs = this.#settings().heartbeatSeconds * 1000;
 		if (!launch.planning && !launch.debounce && Date.now() - launch.lastRoundAt >= heartbeatMs) this.#wake("heartbeat", launch);
 	}

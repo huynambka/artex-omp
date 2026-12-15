@@ -68,6 +68,21 @@ export interface Command {
 	done_at: number | null;
 }
 
+/** A worker's request for operator input (ARTEX ask_operator); answered through the main session. */
+export interface Question {
+	id: string;
+	goal_id: string;
+	intent_id: string;
+	agent_id: string | null;
+	question: string;
+	answer: string | null;
+	/** "main", "timeout" or "cancelled" once closed. */
+	closed_by: string | null;
+	asked_at: number;
+	announced_at: number | null;
+	closed_at: number | null;
+}
+
 /** Settled work folded out of the planner's overview (ARTEX cold digests). */
 export interface ColdBlock {
 	id: string;
@@ -121,6 +136,9 @@ CREATE TABLE IF NOT EXISTS runs(token TEXT PRIMARY KEY, goal_id TEXT NOT NULL RE
 CREATE TABLE IF NOT EXISTS commands(id INTEGER PRIMARY KEY AUTOINCREMENT, goal_id TEXT NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
   kind TEXT NOT NULL CHECK(kind IN ('kill','steer')), intent_id TEXT NOT NULL, body TEXT NOT NULL, author TEXT NOT NULL,
   created_at INTEGER NOT NULL, result TEXT, done_at INTEGER);
+CREATE TABLE IF NOT EXISTS questions(id TEXT PRIMARY KEY, goal_id TEXT NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
+  intent_id TEXT NOT NULL, agent_id TEXT, question TEXT NOT NULL, answer TEXT, closed_by TEXT,
+  asked_at INTEGER NOT NULL, announced_at INTEGER, closed_at INTEGER);
 CREATE TABLE IF NOT EXISTS cold_since(node_id TEXT PRIMARY KEY REFERENCES nodes(id) ON DELETE CASCADE, round INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS cold_blocks(id TEXT PRIMARY KEY, goal_id TEXT NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
   summary TEXT NOT NULL, created_at INTEGER NOT NULL);
@@ -291,6 +309,36 @@ export class GraphStore {
 		this.#db
 			.query("UPDATE runs SET status = 'ended', ended_at = ?, output = COALESCE(?, output) WHERE token = ? AND status = 'active'")
 			.run(Date.now(), output ?? null, token);
+	}
+
+	addQuestion(intentId: string, agentId: string | null, question: string): Question {
+		const goal = this.#requireGoal();
+		const id = crypto.randomUUID();
+		this.#db
+			.query("INSERT INTO questions(id, goal_id, intent_id, agent_id, question, asked_at) VALUES (?, ?, ?, ?, ?, ?)")
+			.run(id, goal.id, intentId, agentId, question, Date.now());
+		return this.getQuestion(id) as Question;
+	}
+
+	getQuestion(id: string): Question | undefined {
+		return (this.#db.query("SELECT * FROM questions WHERE id = ?").get(id) as Question | null) ?? undefined;
+	}
+
+	/** Questions still waiting for an answer, oldest first. */
+	openQuestions(): Question[] {
+		return this.#db.query("SELECT * FROM questions WHERE closed_at IS NULL ORDER BY asked_at, rowid").all() as Question[];
+	}
+
+	markAnnounced(id: string): void {
+		this.#db.query("UPDATE questions SET announced_at = ? WHERE id = ?").run(Date.now(), id);
+	}
+
+	/** Close an open question; false when it was already closed. */
+	closeQuestion(id: string, by: string, answer: string | null): boolean {
+		const res = this.#db
+			.query("UPDATE questions SET answer = ?, closed_by = ?, closed_at = ? WHERE id = ? AND closed_at IS NULL")
+			.run(answer, by, Date.now(), id);
+		return res.changes > 0;
 	}
 
 	/** Every edge touching a node, either direction. */

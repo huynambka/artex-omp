@@ -60,7 +60,7 @@ The assignment lists the running intents. On a heartbeat round, or when one has 
 
 - **Stalled or drifting within its intent** (looping, redoing finished work, ignoring a hint): `artex_work_steer` with a short, concrete correction ("stop X, do Y"). The worker reads it before its next action and keeps its progress.
 - **Whole direction is wrong** or no longer worth it (the goal moved on, a fact made it pointless): `artex_work_kill` with the reason, then add a better intent if one is needed.
-- Otherwise leave it alone. Do not kill work only because it is slow.
+- Otherwise leave it alone. Do not kill work only because it is slow, and never kill or steer a worker marked `[waiting for the operator: …]`: the user is being asked and the main session coordinates its reply.
 
 ### 6. Submit
 

@@ -64,6 +64,13 @@ Tools for following and steering workers (the main session, the planner and work
 | `artex_work_kill` | Stop a running intent or cancel a pending one; it becomes `stopped` with a fact saying who and why |
 | `artex_work_steer` | Send a correction into a running worker; it reads it before its next action, without losing progress |
 
+**Asking the operator** (ARTEX `ask_operator`): a worker that needs something only you can give (a code, credentials, a decision, a command to run on your machine) calls `artex_ask_operator`. The call waits while the worker keeps its progress. The engine wakes the main agent with the question (a turn starts when the session is idle, otherwise after the current one); the main agent asks you with omp's `ask` form, then coordinates: `artex_operator_answer` passes your reply to the worker, and it can also steer or kill that worker or relay your decision to the planner with `artex_add_hint`. The status line shows `· 1 question for you` while one waits. A question with no answer after 30 minutes ends the wait; the worker records the blocker and finishes as failed. The planner leaves waiting workers alone.
+
+| Main-session tool | Does |
+|---|---|
+| `artex_operator_answer` | Pass the user's reply to the waiting worker |
+| `artex_add_hint` | Relay a user decision to the planner as a hint (marked as relayed by the main agent); it wakes the planner |
+
 Steering goes through omp's agent messaging (the same delivery as writing to `agent://<id>`), so the worker sees it as a message from `ArtexPlanner` or `ArtexUser`. Ask the main agent, for example "kill the ARTEX worker that is stuck on X" or "tell the running worker to skip the tests".
 
 ## Prompts

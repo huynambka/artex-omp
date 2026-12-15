@@ -26,7 +26,7 @@ Restart omp after installing.
 
 ## Config
 
-`/artex config` opens a picker in the TUI. The same settings can be set directly:
+`/artex config` opens a menu in the TUI; the model and effort entries open ARTEX's own pickers, laid out like omp's `/model` (providers, search, context window, price, reasoning) and `/effort` (only the levels the chosen model supports). omp's own `/model` and `/effort` are not changed. The same settings can be set directly:
 
 ```text
 /artex config show

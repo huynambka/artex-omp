@@ -3,6 +3,7 @@ import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { loadConfig } from "../lib/config";
 import { runConfigCommand } from "../lib/config-command";
+import { artexCompletions } from "../lib/completions";
 import { createDispatcher } from "../lib/dispatch";
 import { createEngine, type Engine } from "../lib/engine";
 import { ArtexError, type GraphStore, openStore } from "../lib/store";
@@ -108,7 +109,9 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("artex", {
-		description: "ARTEX goal engine: /artex <prompt> | show | hint <text> | stop | resume | drop",
+		description: "ARTEX goal engine: /artex <prompt> | show | web | config | hint <text> | stop | resume | drop",
+		getArgumentCompletions: (prefix: string) =>
+			artexCompletions(prefix, () => (main ? main.ctx.models.list().map(m => `${m.provider}/${m.id}`) : [])),
 		handler: async (args, ctx) => {
 			if (ctx.agent.kind !== "main" || !main) {
 				ctx.ui.notify("ARTEX: chỉ dùng trong session chính.", "error");

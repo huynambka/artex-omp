@@ -6,7 +6,6 @@ import { runConfigCommand } from "../lib/config-command";
 import { artexCompletions } from "../lib/completions";
 import { createDispatcher } from "../lib/dispatch";
 import { createEngine, type Engine } from "../lib/engine";
-import { openUrl } from "../lib/open-url";
 import { ArtexError, type GraphStore, openStore } from "../lib/store";
 import { registerGraphTools } from "../lib/tools";
 import { TranscriptReader, transcriptDir, transcriptFile } from "../lib/transcript";
@@ -57,7 +56,7 @@ function ensureWeb(state: MainState): WebServer | undefined {
 		},
 		onError: err => state.ctx.ui.notify(`ARTEX: web error: ${err instanceof Error ? err.message : String(err)}`, "error"),
 	});
-	state.ctx.ui.notify(`ARTEX web: ${state.web.url} (/artex web opens it)`, "info");
+	state.ctx.ui.notify(`ARTEX web: ${state.web.url}`, "info");
 	return state.web;
 }
 
@@ -66,13 +65,13 @@ function stopWeb(state: MainState): void {
 	state.web = undefined;
 }
 
-/** `/artex web`: open the web view in a browser, or print its address when no browser can be opened. */
-async function openWeb(state: MainState): Promise<void> {
+/** `/artex web`: print the web view's address, starting the server if it is not running. */
+function showWebUrl(state: MainState): void {
 	if (!state.store.getGoal()) throw new ArtexError("no goal; the web view runs while a goal exists. Start one with /artex <prompt>.");
+	const running = state.web !== undefined;
 	const web = ensureWeb(state);
-	if (!web) return;
-	if (await openUrl(web.url)) state.ctx.ui.notify(`ARTEX: opened ${web.url}`, "info");
-	else state.ctx.ui.notify(`ARTEX: could not open a browser; open ${web.url}`, "warning");
+	// A freshly started server already announced its URL.
+	if (web && running) state.ctx.ui.notify(`ARTEX web: ${web.url}`, "info");
 }
 
 export default function (pi: ExtensionAPI) {
@@ -141,7 +140,7 @@ export default function (pi: ExtensionAPI) {
 				if (!input) {
 					ctx.ui.notify(USAGE, "info");
 				} else if (rest.length === 0 && head === "web") {
-					await openWeb(main);
+					showWebUrl(main);
 				} else if (rest.length === 0 && head === "show") {
 					await showArtex(ctx, main.store, main.engine);
 				} else if (rest.length === 0 && head === "stop") {

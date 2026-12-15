@@ -1,8 +1,9 @@
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { agentRows } from "./agent-state";
-import { type ShowStyle, renderShow } from "./agents-view";
+import { type ShowStyle, renderShow, renderTabBar, type ShowTab } from "./agents-view";
 import type { Engine } from "./engine";
+import { renderGraphTab } from "./graph-ascii";
 import type { GraphStore } from "./store";
 import { TranscriptReader, transcriptFile } from "./transcript";
 
@@ -12,7 +13,7 @@ export function fitAnsi(text: string, width: number): string {
 	return cut + " ".repeat(Math.max(0, width - visibleWidth(cut)));
 }
 
-/** Fullscreen view: ARTEX subagents top-left, the selected agent's transcript on the right. */
+/** Fullscreen view with two tabs: agents + transcript, and the exploration graph. */
 export async function showArtex(ctx: ExtensionContext, store: GraphStore, engine: Engine): Promise<void> {
 	if (ctx.mode !== "tui") {
 		ctx.ui.notify("ARTEX: /artex show needs the TUI", "warning");
@@ -30,6 +31,12 @@ export async function showArtex(ctx: ExtensionContext, store: GraphStore, engine
 			let follow = true;
 			/** Index chosen by a key press, resolved to a run token on the next render. */
 			let pick: number | undefined;
+			let tab: ShowTab = "agents";
+			// Graph tab scroll and page size (columns, rows).
+			let gx = 0;
+			let gy = 0;
+			let gPageW = 1;
+			let gPageH = 1;
 			const timer = ctx.setInterval(() => ui.requestRender(), 1000);
 			const style: ShowStyle = {
 				accent: s => theme.fg("accent", s),
@@ -47,6 +54,17 @@ export async function showArtex(ctx: ExtensionContext, store: GraphStore, engine
 			};
 			return {
 				render(width: number): string[] {
+					// The host keeps its status line below fullscreen views; leave that row free. One row for the tabs.
+					const height = Math.max(4, ui.size().rows - 2);
+					const bar = renderTabBar(tab, width, style, fitAnsi);
+					if (tab === "graph") {
+						const out = renderGraphTab({ snapshot: store.snapshot(), scrollX: gx, scrollY: gy, width, height }, style, fitAnsi);
+						gx = out.scrollX;
+						gy = out.scrollY;
+						gPageW = out.pageW;
+						gPageH = out.pageH;
+						return [bar, ...out.rows];
+					}
 					const goal = store.getGoal();
 					const agents = goal ? agentRows(store.listRuns(), store.listNodes({ kind: "intent" }), engine.agents()) : [];
 					count = agents.length;
@@ -59,8 +77,6 @@ export async function showArtex(ctx: ExtensionContext, store: GraphStore, engine
 					const row = agents[cursor];
 					const transcript =
 						goal && row?.run.agent_id ? reader.read(transcriptFile(ctx.cwd, goal.id, row.run.agent_id)) : [];
-					// The host keeps its status line below fullscreen views; leave that row free.
-					const height = Math.max(4, ui.size().rows - 1);
 					const out = renderShow(
 						{ goal, agents, cursor, transcript, scroll, follow, width, height, now: Date.now() },
 						style,
@@ -68,9 +84,65 @@ export async function showArtex(ctx: ExtensionContext, store: GraphStore, engine
 					);
 					scroll = out.scroll;
 					page = Math.max(1, out.page);
-					return out.rows;
+					return [bar, ...out.rows];
 				},
 				handleInput(data: string): void {
+					if (data === "\t" || data === "1" || data === "2") {
+						tab = data === "1" ? "agents" : data === "2" ? "graph" : tab === "agents" ? "graph" : "agents";
+						ui.requestRender();
+						return;
+					}
+					if (data === "q" || data === "\x1b" || data === "\x03") {
+						done(undefined);
+						return;
+					}
+					if (tab === "graph") {
+						const stepX = 4;
+						switch (data) {
+							case "h":
+							case "\x1b[D":
+							case "\x1bOD":
+								gx = Math.max(0, gx - stepX);
+								break;
+							case "l":
+							case "\x1b[C":
+							case "\x1bOC":
+								gx += stepX;
+								break;
+							case "H":
+								gx = Math.max(0, gx - Math.floor(gPageW / 2));
+								break;
+							case "L":
+								gx += Math.floor(gPageW / 2);
+								break;
+							case "k":
+							case "\x1b[A":
+							case "\x1bOA":
+								gy = Math.max(0, gy - 1);
+								break;
+							case "j":
+							case "\x1b[B":
+							case "\x1bOB":
+								gy += 1;
+								break;
+							case "\x1b[5~":
+								gy = Math.max(0, gy - gPageH);
+								break;
+							case "\x1b[6~":
+								gy += gPageH;
+								break;
+							case "g":
+							case "\x1b[H":
+							case "\x1b[1~":
+								gx = 0;
+								gy = 0;
+								break;
+							default:
+								return;
+						}
+						ui.requestRender();
+						return;
+					}
 					switch (data) {
 						case "j":
 						case "\x1b[B":
@@ -99,10 +171,7 @@ export async function showArtex(ctx: ExtensionContext, store: GraphStore, engine
 						case "G":
 							follow = true;
 							break;
-						case "q":
-						case "\x1b":
-						case "\x03":
-							done(undefined);
+						default:
 							return;
 					}
 					ui.requestRender();

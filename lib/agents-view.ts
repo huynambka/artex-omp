@@ -31,7 +31,20 @@ export interface ShowOutput {
 	page: number;
 }
 
-const FOOTER = " ↑↓/jk agent · PgUp/PgDn transcript · G follow · q/esc close";
+const FOOTER = " ↑↓/jk agent · PgUp/PgDn transcript · G follow · Tab graph · q/esc close";
+
+export type ShowTab = "agents" | "graph";
+
+const TABS: Array<[ShowTab, string]> = [
+	["agents", "1 Agents"],
+	["graph", "2 Graph"],
+];
+
+/** Top row of /artex show: the tabs, the active one highlighted. */
+export function renderTabBar(active: ShowTab, width: number, style: ShowStyle, fit: Fit): string {
+	const tabs = TABS.map(([tab, label]) => (tab === active ? style.select(` ${label} `) : style.muted(` ${label} `))).join(" ");
+	return fit(` ${tabs}  ${style.muted("Tab switch")}`, width);
+}
 
 function oneLine(text: string): string {
 	return text.replace(/\s+/g, " ").trim();

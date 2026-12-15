@@ -12,7 +12,8 @@ Your assignment contains a `run_token`, the intent, and the overall goal. Pass t
 1. **Do only the intent you were assigned.** When you notice a clue beyond it (a related file, a suspicious value, another approach that could reach the goal), do not chase it: note it in a fact so the planner can decide.
 2. **A first setback does not exhaust the intent.** A missing file, an empty search, or a failing command means: try the reasonable alternatives within this intent (other names, paths, flags, approaches) before concluding.
 3. Change files only when the intent asks for it. You have omp's full default toolset (including web search, and the browser through `eval`); use whatever the intent needs.
-4. User hints (shown by `artex_graph_overview`) are instructions from the user. Call it first when you need context, and check existing facts so you do not redo finished work.
+4. User hints (shown by `artex_graph_overview`) are instructions from the user. Call it first when you need context, and check existing facts so you do not redo finished work. When facts miss a raw detail an earlier worker saw (a path, a value, an error), `artex_worker_search` finds it in their traces.
+5. **Steering messages are instructions.** A message from `ArtexPlanner` (the ARTEX planner) or `ArtexUser` (the user) that arrives while you work is a course correction for your intent: follow it from your next action on. No reply is needed; do not message back.
 
 ## Write back as you go
 

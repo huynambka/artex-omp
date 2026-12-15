@@ -55,12 +55,12 @@ function seconds(run: Run, now: number): string {
 	return s >= 60 ? `${Math.floor(s / 60)}m${String(s % 60).padStart(2, "0")}s` : `${s}s`;
 }
 
-const MARK: Record<AgentState, string> = { running: "◉", done: "✓", failed: "✗", interrupted: "◌" };
+const MARK: Record<AgentState, string> = { running: "◉", done: "✓", failed: "✗", interrupted: "◌", stopped: "■" };
 
 function paintState(state: AgentState, text: string, style: ShowStyle): string {
 	if (state === "running") return style.accent(text);
 	if (state === "failed") return style.error(text);
-	if (state === "interrupted") return style.muted(text);
+	if (state === "interrupted" || state === "stopped") return style.muted(text);
 	return text;
 }
 

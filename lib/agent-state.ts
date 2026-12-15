@@ -8,13 +8,14 @@ export interface AgentRow {
 	live?: AgentView;
 }
 
-export type AgentState = "running" | "done" | "failed" | "interrupted";
+export type AgentState = "running" | "done" | "failed" | "interrupted" | "stopped";
 
 export function agentState(row: AgentRow): AgentState {
 	if (row.run.status === "active") return "running";
 	if (row.run.role === "planner") return "done";
 	const s = row.intent?.status;
-	return s === "failed" ? "failed" : s === "interrupted" || s === "pending" || s === "running" ? "interrupted" : "done";
+	if (s === "failed" || s === "stopped") return s;
+	return s === "interrupted" || s === "pending" || s === "running" ? "interrupted" : "done";
 }
 
 export function agentTask(row: AgentRow): string {

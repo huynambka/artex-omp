@@ -10,7 +10,7 @@ import { Trace, TraceCollapsible, TraceIcon, TraceLine, TraceTitle } from "./Tra
 
 type Block = { kind: "trace"; steps: Array<{ step: Step; index: number }> } | { kind: "message"; step: Step; index: number };
 
-const STATE_TONE = { running: "info", done: "success", failed: "destructive", interrupted: "warning" } as const;
+const STATE_TONE = { running: "info", done: "success", failed: "destructive", interrupted: "warning", stopped: "warning" } as const;
 
 export function duration(ms: number): string {
 	const s = Math.max(0, Math.round(ms / 1000));
@@ -22,6 +22,14 @@ export function duration(ms: number): string {
 function draw(step: Step, index: number) {
 	if (step.kind === "tool") return <ToolStep key={index} name={step.name} input={step.input} output={step.output} status={step.status} />;
 	if (step.kind === "thinking") return <ReasoningStep key={index} text={step.text} />;
+	if (step.kind === "incoming") {
+		return (
+			<div key={index} className="incoming">
+				<div className="incoming-from">Message from {step.from}</div>
+				<Markdown text={step.text} />
+			</div>
+		);
+	}
 	return <Markdown key={index} text={step.text} />;
 }
 
@@ -30,7 +38,7 @@ export function AgentTimeline({ row, items, now }: { row: AgentRow; items: Trans
 	const blocks: Block[] = [];
 	steps.forEach((step, index) => {
 		const last = blocks.at(-1);
-		if (step.kind === "message") blocks.push({ kind: "message", step, index });
+		if (step.kind === "message" || step.kind === "incoming") blocks.push({ kind: "message", step, index });
 		else if (last?.kind === "trace") last.steps.push({ step, index });
 		else blocks.push({ kind: "trace", steps: [{ step, index }] });
 	});

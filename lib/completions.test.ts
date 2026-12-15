@@ -13,7 +13,8 @@ describe("/artex completions", () => {
 	});
 
 	test("config subcommands, roles, fields and values keep the earlier words", () => {
-		expect(labels("config ")).toEqual(["show", "workers", "planner", "worker"]);
+		expect(labels("config ")).toEqual(["show", "workers", "heartbeat", "planner", "worker"]);
+		expect(values("config heartbeat 1")).toEqual(["config heartbeat 1m", "config heartbeat 10m", "config heartbeat 15m"]);
 		expect(values("config pl")).toEqual(["config planner "]);
 		expect(values("config worker e")).toEqual(["config worker effort "]);
 		expect(labels("config workers ")).toEqual(["1", "2", "3", "4", "5", "6", "7", "8"]);

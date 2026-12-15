@@ -4,7 +4,7 @@ import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { loadConfig } from "../lib/config";
 import { runConfigCommand } from "../lib/config-command";
 import { artexCompletions } from "../lib/completions";
-import { createDispatcher } from "../lib/dispatch";
+import { createDispatcher, createSteerer } from "../lib/dispatch";
 import { createEngine, type Engine } from "../lib/engine";
 import { ArtexError, type GraphStore, openStore } from "../lib/store";
 import { registerGraphTools } from "../lib/tools";
@@ -104,7 +104,11 @@ export default function (pi: ExtensionAPI) {
 					notify: (msg, level) => state.ctx.ui.notify(msg, level),
 					changed: refreshStatus,
 				},
-				() => ({ workers: loadConfig(state.ctx.cwd).workers }),
+				() => {
+					const config = loadConfig(state.ctx.cwd);
+					return { workers: config.workers, heartbeatSeconds: config.heartbeatSeconds };
+				},
+				{ steer: createSteerer(pi) },
 			),
 		};
 		main = state;

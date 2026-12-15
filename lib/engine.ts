@@ -1,4 +1,4 @@
-import { ArtexError, type GraphNode, type GraphStore, type Role } from "./store";
+import { ArtexError, type Command, type GraphNode, type GraphStore, type Role } from "./store";
 
 export interface DispatchRequest {
 	role: Role;
@@ -16,6 +16,8 @@ export interface DispatchResult {
 	aborted: boolean;
 }
 export type Dispatcher = (req: DispatchRequest) => Promise<DispatchResult>;
+/** Deliver a message into a running subagent; resolves to omp's delivery outcome, rejects when it cannot. */
+export type Steerer = (agentId: string, from: string, body: string) => Promise<string>;
 export interface EngineEvents {
 	notify(msg: string, level: "info" | "warning" | "error"): void;
 	changed(): void;
@@ -37,29 +39,79 @@ export interface Engine {
 	dispose(): Promise<void>;
 }
 
-export const LIMITS = { maxIntentsPerRound: 5, maxPlannerRounds: 20, stopWaitMs: 15_000 } as const;
+export const LIMITS = { maxIntentsPerRound: 5, maxPlannerRounds: 60, stopWaitMs: 15_000 } as const;
 
 export interface EngineSettings {
-	/** Workers running at the same time; read at the start of every round. */
+	/** Workers running at the same time; read whenever a worker slot frees up. */
 	workers: number;
+	/** A planner round runs when this long has passed since the last one with nothing else waking it. */
+	heartbeatSeconds: number;
 }
 
+export interface EngineTiming {
+	/** Wake-ups within this window are coalesced into one planner round. */
+	debounceMs: number;
+	/** How often queued kill/steer commands and the heartbeat are checked. */
+	tickMs: number;
+}
+
+export const DEFAULT_TIMING: EngineTiming = { debounceMs: 800, tickMs: 1000 };
+
+export interface EngineOptions {
+	steer?: Steerer;
+	timing?: Partial<EngineTiming>;
+}
+
+interface WorkerSlot {
+	intentId: string;
+	agentId: string;
+	controller: AbortController;
+}
+
+/** Everything that belongs to one launch (start/resume); stop, drop and dispose discard it. */
+interface Launch {
+	generation: number;
+	controller: AbortController;
+	workers: Map<string, WorkerSlot>;
+	/** Reasons collected for the next planner round; non-empty means a round is wanted. */
+	wake: string[];
+	debounce: ReturnType<typeof setTimeout> | undefined;
+	tick: ReturnType<typeof setInterval>;
+	planning: boolean;
+	rounds: number;
+	lastRoundAt: number;
+}
+
+const STEER_SENDER: Record<string, string> = { planner: "ArtexPlanner", main: "ArtexUser" };
+
+function duration(ms: number): string {
+	const s = Math.max(0, Math.round(ms / 1000));
+	return s >= 60 ? `${Math.floor(s / 60)}m${String(s % 60).padStart(2, "0")}s` : `${s}s`;
+}
+
+/**
+ * Event-driven, like ARTEX: the planner runs at start, after workers finish (debounced), on hints and on a
+ * heartbeat, alongside running workers; pending intents go to free worker slots as soon as they exist.
+ */
 class GoalEngine implements Engine {
 	readonly #store: GraphStore;
 	readonly #dispatch: Dispatcher;
 	readonly #events: EngineEvents;
 	readonly #settings: () => EngineSettings;
+	readonly #steer: Steerer | undefined;
+	readonly #timing: EngineTiming;
 	readonly #agents = new Map<string, AgentView>();
 	readonly #inflight = new Set<Promise<unknown>>();
-	#controller: AbortController | undefined;
-	#hintPending = false;
+	#launch: Launch | undefined;
 	#seq = 0;
 
-	constructor(store: GraphStore, dispatch: Dispatcher, events: EngineEvents, settings: () => EngineSettings) {
+	constructor(store: GraphStore, dispatch: Dispatcher, events: EngineEvents, settings: () => EngineSettings, options: EngineOptions) {
 		this.#store = store;
 		this.#dispatch = dispatch;
 		this.#events = events;
 		this.#settings = settings;
+		this.#steer = options.steer;
+		this.#timing = { ...DEFAULT_TIMING, ...options.timing };
 	}
 
 	agents(): AgentView[] {
@@ -69,7 +121,7 @@ class GoalEngine implements Engine {
 	start(prompt: string): void {
 		this.#store.createGoal(prompt);
 		this.#events.changed();
-		this.#launch();
+		this.#begin("goal started");
 	}
 
 	hint(text: string): void {
@@ -77,8 +129,8 @@ class GoalEngine implements Engine {
 		const goalNode = this.#store.goalNode();
 		if (!goal || !goalNode) throw new ArtexError("no goal.");
 		this.#store.addNode({ kind: "hint", author: "user", content: text }, [{ from: "$self", to: goalNode.id, kind: "informs" }]);
-		this.#hintPending = true;
-		if (goal.status !== "running") this.#events.notify(`ARTEX: hint saved; the goal is ${goal.status}.`, "info");
+		if (goal.status === "running") this.#wake("user hint");
+		else this.#events.notify(`ARTEX: hint saved; the goal is ${goal.status}.`, "info");
 		this.#events.changed();
 	}
 
@@ -102,7 +154,7 @@ class GoalEngine implements Engine {
 		this.#store.bumpGeneration();
 		this.#store.setGoalStatus("running");
 		this.#events.changed();
-		this.#launch();
+		this.#begin("goal resumed");
 	}
 
 	async drop(): Promise<void> {
@@ -113,16 +165,26 @@ class GoalEngine implements Engine {
 	}
 
 	async dispose(): Promise<void> {
-		this.#controller?.abort();
+		this.#end();
 		await this.#settle();
 	}
 
 	/** Invalidate every outstanding run, abort dispatches and wait for them. */
 	async #halt(): Promise<void> {
 		this.#store.bumpGeneration();
-		this.#controller?.abort();
+		this.#end();
 		await this.#settle();
 		this.#agents.clear();
+	}
+
+	/** Abort the current launch and its timers without touching the goal. */
+	#end(): void {
+		const launch = this.#launch;
+		if (!launch) return;
+		this.#launch = undefined;
+		launch.controller.abort();
+		clearTimeout(launch.debounce);
+		clearInterval(launch.tick);
 	}
 
 	async #settle(): Promise<void> {
@@ -133,132 +195,194 @@ class GoalEngine implements Engine {
 		clearTimeout(timer);
 	}
 
+	#track(promise: Promise<unknown>): void {
+		this.#inflight.add(promise);
+		promise.finally(() => this.#inflight.delete(promise)).catch(() => {});
+	}
+
 	/** omp refuses to reuse a subagent id within a process, so ids carry goal, generation and a counter. */
 	#agentId(role: Role, generation: number): string {
 		const goal = this.#store.getGoal()?.id.slice(0, 6) ?? "none";
 		return `Artex${role === "planner" ? "Planner" : "Worker"}${goal}G${generation}N${++this.#seq}`;
 	}
 
-	/** True while this loop may still write: not aborted (stop/drop/dispose) and goal unchanged and running. */
-	#live(generation: number, signal?: AbortSignal): boolean {
-		if (signal?.aborted) return false;
+	/** The launch, while it may still act: not ended, goal unchanged and running. */
+	#live(launch: Launch | undefined = this.#launch): launch is Launch {
+		if (!launch || launch !== this.#launch || launch.controller.signal.aborted) return false;
 		const goal = this.#store.getGoal();
-		return goal !== undefined && goal.generation === generation && goal.status === "running";
+		return goal !== undefined && goal.generation === launch.generation && goal.status === "running";
 	}
 
-	#launch(): void {
+	#begin(reason: string): void {
 		const goal = this.#store.getGoal();
 		if (!goal) return;
-		const generation = goal.generation;
-		const controller = new AbortController();
-		this.#controller = controller;
-		this.#hintPending = false;
-		const loop = this.#loop(generation, controller.signal)
+		this.#end();
+		const launch: Launch = {
+			generation: goal.generation,
+			controller: new AbortController(),
+			workers: new Map(),
+			wake: [reason],
+			debounce: undefined,
+			tick: setInterval(() => this.#onTick(launch), this.#timing.tickMs),
+			planning: false,
+			rounds: 0,
+			lastRoundAt: Date.now(),
+		};
+		this.#launch = launch;
+		this.#plan(launch);
+	}
+
+	/** Ask for a planner round; bursts within the debounce window become one round. */
+	#wake(reason: string, launch: Launch | undefined = this.#launch): void {
+		if (!this.#live(launch)) return;
+		if (!launch.wake.includes(reason)) launch.wake.push(reason);
+		if (launch.planning || launch.debounce) return;
+		launch.debounce = setTimeout(() => {
+			launch.debounce = undefined;
+			this.#plan(launch);
+		}, this.#timing.debounceMs);
+	}
+
+	#plan(launch: Launch): void {
+		if (!this.#live(launch) || launch.planning || launch.wake.length === 0) return;
+		const reasons = launch.wake.splice(0);
+		launch.planning = true;
+		const round = this.#runPlanner(launch, reasons)
 			.catch(err => {
-				if (!this.#live(generation, controller.signal)) return;
+				if (!this.#live(launch)) return;
 				this.#store.setGoalStatus("stopped");
+				this.#end();
 				this.#events.notify(`ARTEX: engine error: ${err instanceof Error ? err.message : String(err)}`, "error");
 			})
-			.finally(() => this.#events.changed());
-		this.#track(loop);
+			.finally(() => {
+				launch.planning = false;
+				launch.lastRoundAt = Date.now();
+				this.#afterRound(launch);
+				this.#events.changed();
+			});
+		this.#track(round);
 	}
 
-	#track(promise: Promise<unknown>): void {
-		this.#inflight.add(promise);
-		promise.finally(() => this.#inflight.delete(promise)).catch(() => {});
-	}
-
-	async #loop(generation: number, signal: AbortSignal): Promise<void> {
-		const prompt = this.#store.getGoal()?.prompt ?? "";
-		for (let round = 1; round <= LIMITS.maxPlannerRounds; round++) {
-			if (!this.#live(generation, signal)) return;
-			this.#hintPending = false;
-			await this.#runPlanner(generation, round, prompt, signal);
-			if (signal.aborted) return;
-			if (!this.#live(generation)) {
-				this.#announce(generation);
-				return;
-			}
-			const pending = this.#store.listNodes({ kind: "intent", status: "pending" });
-			if (pending.length === 0) {
-				this.#store.setGoalStatus("blocked", "Planner added no new intents");
-				this.#announce(generation);
-				return;
-			}
-			const workers = Math.max(1, this.#settings().workers);
-			await this.#runWorkers(generation, pending.slice(0, Math.max(LIMITS.maxIntentsPerRound, workers)), workers, prompt, signal);
-		}
-		if (this.#live(generation, signal)) {
-			this.#store.setGoalStatus("stopped");
-			this.#events.notify(
-				`ARTEX: stopped after ${LIMITS.maxPlannerRounds} planner rounds; use /artex resume to continue.`,
-				"warning",
-			);
-		}
-	}
-
-	#announce(generation: number): void {
+	#afterRound(launch: Launch): void {
+		if (launch !== this.#launch) return;
 		const goal = this.#store.getGoal();
-		if (!goal || goal.generation !== generation) return;
-		if (goal.status === "achieved" || goal.status === "blocked") {
+		if (!goal || goal.generation !== launch.generation) return;
+		if (goal.status !== "running") {
+			this.#finish(launch);
+			return;
+		}
+		this.#pump(launch);
+		if (launch.wake.length > 0) {
+			this.#wake(launch.wake[0] as string, launch);
+			return;
+		}
+		if (launch.workers.size === 0 && this.#store.listNodes({ kind: "intent", status: "pending" }).length === 0) {
+			this.#store.setGoalStatus("blocked", "Planner added no new intents");
+			this.#finish(launch);
+		}
+	}
+
+	/** The goal left `running` (resolved or blocked): stop remaining workers and announce it. */
+	#finish(launch: Launch): void {
+		for (const slot of launch.workers.values()) this.#stopIntent(slot.intentId, "goal resolved", "engine");
+		this.#end();
+		const goal = this.#store.getGoal();
+		if (goal?.status === "achieved" || goal?.status === "blocked") {
 			const level = goal.status === "achieved" ? "info" : "warning";
 			this.#events.notify(`ARTEX: goal ${goal.status}: ${goal.summary ?? ""}`.trim(), level);
 		}
 	}
 
-	async #runPlanner(generation: number, round: number, prompt: string, signal: AbortSignal): Promise<void> {
-		const id = this.#agentId("planner", generation);
-		const run = this.#store.beginRun("planner", generation, undefined, id);
+	async #runPlanner(launch: Launch, reasons: string[]): Promise<void> {
+		launch.rounds++;
+		if (launch.rounds > LIMITS.maxPlannerRounds) {
+			this.#store.setGoalStatus("stopped");
+			this.#end();
+			this.#events.notify(`ARTEX: stopped after ${LIMITS.maxPlannerRounds} planner rounds; use /artex resume to continue.`, "warning");
+			return;
+		}
+		const goal = this.#store.getGoal();
+		if (!goal) return;
+		const id = this.#agentId("planner", launch.generation);
+		const run = this.#store.beginRun("planner", launch.generation, undefined, id);
+		const running = this.#store.listNodes({ kind: "intent", status: "running" });
+		const pending = this.#store.listNodes({ kind: "intent", status: "pending" });
+		const now = Date.now();
+		const startedAt = new Map(Array.from(this.#agents.values(), a => [a.intentId, a.startedAt] as const));
+		const heartbeat = reasons.includes("heartbeat");
 		const assignment = [
 			`run_token: ${run.token}`,
-			`Goal: ${prompt}`,
-			`Round ${round}. Read the graph, add up to ${LIMITS.maxIntentsPerRound} intents or resolve the goal.`,
-		].join("\n");
-		const result = await this.#run({ role: "planner", goalId: run.goal_id, runToken: run.token, assignment, id, signal });
-		this.#store.endRun(run.token);
-		if (!result.ok && !result.aborted && this.#live(generation, signal)) {
+			`Goal: ${goal.prompt}`,
+			`Round ${launch.rounds}. Woken by: ${reasons.join("; ")}.`,
+			running.length
+				? `Running now (workers keep going while you plan):\n${running.map(n => `- ${n.id} (${duration(now - (startedAt.get(n.id) ?? now))}): ${n.content}`).join("\n")}`
+				: "No intent is running.",
+			`Pending intents: ${pending.length}.`,
+			heartbeat
+				? "This is a heartbeat round: review the running intents (artex_worker_trace), artex_work_steer the stalled or off-track ones, artex_work_kill the ones whose whole direction is wrong; then judge the goal."
+				: "",
+			`Read the graph, then add up to ${LIMITS.maxIntentsPerRound} intents, resolve the goal, or add nothing when pending and running intents already cover every direction.`,
+		]
+			.filter(Boolean)
+			.join("\n");
+		const result = await this.#run(launch, { role: "planner", goalId: run.goal_id, runToken: run.token, assignment, id });
+		this.#store.endRun(run.token, result.output || undefined);
+		if (!result.ok && !result.aborted && this.#live(launch)) {
 			throw new ArtexError(`planner failed: ${result.error ?? result.output.slice(0, 300)}`);
 		}
 	}
 
-	async #runWorkers(generation: number, intents: GraphNode[], workers: number, prompt: string, signal: AbortSignal): Promise<void> {
-		const queue = [...intents];
-		const lane = async (): Promise<void> => {
-			while (queue.length > 0 && this.#live(generation, signal) && !this.#hintPending) {
-				const intent = queue.shift();
-				if (intent) await this.#runWorker(generation, intent, prompt, signal);
-			}
-		};
-		await Promise.all(Array.from({ length: Math.min(workers, queue.length) }, lane));
+	/** Hand pending intents, oldest first, to free worker slots. */
+	#pump(launch: Launch): void {
+		if (!this.#live(launch)) return;
+		const limit = Math.max(1, this.#settings().workers);
+		for (const intent of this.#store.listNodes({ kind: "intent", status: "pending" })) {
+			if (launch.workers.size >= limit) break;
+			if (!launch.workers.has(intent.id)) this.#startWorker(launch, intent);
+		}
 	}
 
-	async #runWorker(generation: number, intent: GraphNode, prompt: string, signal: AbortSignal): Promise<void> {
+	#startWorker(launch: Launch, intent: GraphNode): void {
+		const goal = this.#store.getGoal();
+		if (!goal) return;
 		this.#store.setIntentStatus(intent.id, "running");
-		const id = this.#agentId("worker", generation);
-		const run = this.#store.beginRun("worker", generation, intent.id, id);
-		const assignment = [`run_token: ${run.token}`, `Intent ${intent.id}: ${intent.content}`, `Goal: ${prompt}`].join("\n");
-		const result = await this.#run({
+		const id = this.#agentId("worker", launch.generation);
+		const slot: WorkerSlot = { intentId: intent.id, agentId: id, controller: new AbortController() };
+		launch.workers.set(intent.id, slot);
+		const run = this.#store.beginRun("worker", launch.generation, intent.id, id);
+		const assignment = [`run_token: ${run.token}`, `Intent ${intent.id}: ${intent.content}`, `Goal: ${goal.prompt}`].join("\n");
+		const work = this.#run(launch, {
 			role: "worker",
 			goalId: run.goal_id,
 			runToken: run.token,
 			assignment,
 			id,
 			intentId: intent.id,
-			signal,
+			signal: slot.controller.signal,
+		}).then(result => {
+			const stillCurrent = this.#live(launch) && !result.aborted;
+			if (stillCurrent && this.#store.getNode(intent.id)?.status === "running") {
+				this.#store.setIntentStatus(intent.id, "failed");
+				const detail = (result.error ?? result.output).slice(0, 500);
+				this.#store.addNode({ kind: "fact", author: "engine", content: `[failed] worker exited without finishing: ${detail}` }, [
+					{ from: intent.id, to: "$self", kind: "yields" },
+				]);
+			}
+			this.#store.endRun(run.token, result.output || result.error || undefined);
+			launch.workers.delete(intent.id);
+			const status = this.#store.getNode(intent.id)?.status ?? "gone";
+			this.#wake(`worker finished: intent ${intent.id} (${status})`, launch);
+			this.#pump(launch);
+			this.#events.changed();
 		});
-		const stillCurrent = this.#store.getGoal()?.generation === generation && !signal.aborted;
-		if (stillCurrent && !result.aborted && this.#store.getNode(intent.id)?.status === "running") {
-			this.#store.setIntentStatus(intent.id, "failed");
-			const detail = (result.error ?? result.output).slice(0, 500);
-			this.#store.addNode({ kind: "fact", author: "engine", content: `[failed] worker exited without finishing: ${detail}` }, [
-				{ from: intent.id, to: "$self", kind: "yields" },
-			]);
-		}
-		this.#store.endRun(run.token);
-		this.#events.changed();
+		this.#track(work);
 	}
 
-	async #run(req: Omit<DispatchRequest, "onProgress"> & { intentId?: string }): Promise<DispatchResult> {
+	async #run(
+		launch: Launch,
+		req: Omit<DispatchRequest, "onProgress" | "signal"> & { intentId?: string; signal?: AbortSignal },
+	): Promise<DispatchResult> {
+		const signal = req.signal ? AbortSignal.any([launch.controller.signal, req.signal]) : launch.controller.signal;
 		const view: AgentView = { id: req.id, role: req.role, intentId: req.intentId, startedAt: Date.now(), lastLine: "starting" };
 		this.#agents.set(req.id, view);
 		this.#events.changed();
@@ -268,14 +392,12 @@ class GoalEngine implements Engine {
 			runToken: req.runToken,
 			assignment: req.assignment,
 			id: req.id,
-			signal: req.signal,
+			signal,
 			onProgress: line => {
 				view.lastLine = line;
 				this.#events.changed();
 			},
-		}).catch(
-			(err): DispatchResult => ({ ok: false, output: "", error: err instanceof Error ? err.message : String(err), aborted: req.signal.aborted }),
-		);
+		}).catch((err): DispatchResult => ({ ok: false, output: "", error: err instanceof Error ? err.message : String(err), aborted: signal.aborted }));
 		this.#track(promise);
 		try {
 			return await promise;
@@ -284,8 +406,64 @@ class GoalEngine implements Engine {
 			this.#events.changed();
 		}
 	}
+
+	/** Mark an intent stopped with a fact saying who stopped it and why; abort its worker when one runs. */
+	#stopIntent(intentId: string, reason: string, by: string): void {
+		this.#store.setIntentStatus(intentId, "stopped");
+		this.#store.addNode({ kind: "fact", author: "engine", content: `[stopped by ${by}] ${reason}` }, [
+			{ from: intentId, to: "$self", kind: "yields" },
+		]);
+		this.#launch?.workers.get(intentId)?.controller.abort();
+	}
+
+	#onTick(launch: Launch): void {
+		if (!this.#live(launch)) return;
+		for (const command of this.#store.pendingCommands()) {
+			if (command.goal_id !== this.#store.getGoal()?.id) {
+				this.#store.finishCommand(command.id, "ignored: belongs to another goal");
+				continue;
+			}
+			this.#track(this.#execute(launch, command));
+		}
+		// Intents the planner adds mid-round start without waiting for the round to end.
+		this.#pump(launch);
+		const heartbeatMs = this.#settings().heartbeatSeconds * 1000;
+		if (!launch.planning && !launch.debounce && Date.now() - launch.lastRoundAt >= heartbeatMs) this.#wake("heartbeat", launch);
+	}
+
+	async #execute(launch: Launch, command: Command): Promise<void> {
+		// Claim it first so the next tick does not run it again.
+		this.#store.finishCommand(command.id, "processing");
+		const intent = this.#store.getNode(command.intent_id);
+		const result = await this.#carryOut(launch, command, intent).catch(err => `failed: ${err instanceof Error ? err.message : String(err)}`);
+		this.#store.finishCommand(command.id, result);
+		this.#events.changed();
+	}
+
+	async #carryOut(launch: Launch, command: Command, intent: GraphNode | undefined): Promise<string> {
+		if (!intent || intent.kind !== "intent") return `failed: no intent ${command.intent_id}`;
+		const slot = launch.workers.get(intent.id);
+		if (command.kind === "kill") {
+			if (intent.status !== "running" && intent.status !== "pending") return `failed: intent is ${intent.status}`;
+			this.#stopIntent(intent.id, command.body, command.author);
+			return slot ? `stopped: worker ${slot.agentId} aborted` : "stopped: pending intent cancelled";
+		}
+		if (!slot) return `failed: intent is ${intent.status}, no worker is running it`;
+		if (!this.#steer) return "failed: steering is unavailable";
+		const sender = STEER_SENDER[command.author] ?? "ArtexPlanner";
+		const who = command.author === "main" ? "the user" : "the ARTEX planner";
+		const body = `[ARTEX steer from ${who}] ${command.body}\n(Follow this within your intent; no reply is needed.)`;
+		const outcome = await this.#steer(slot.agentId, sender, body);
+		return `delivered to ${slot.agentId} (${outcome})`;
+	}
 }
 
-export function createEngine(store: GraphStore, dispatch: Dispatcher, events: EngineEvents, settings: () => EngineSettings): Engine {
-	return new GoalEngine(store, dispatch, events, settings);
+export function createEngine(
+	store: GraphStore,
+	dispatch: Dispatcher,
+	events: EngineEvents,
+	settings: () => EngineSettings,
+	options: EngineOptions = {},
+): Engine {
+	return new GoalEngine(store, dispatch, events, settings, options);
 }

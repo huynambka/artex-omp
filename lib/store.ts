@@ -5,7 +5,7 @@ import * as path from "node:path";
 
 export type GoalStatus = "running" | "stopped" | "interrupted" | "achieved" | "blocked";
 export type NodeKind = "goal" | "intent" | "fact" | "hint" | "digest";
-export type IntentStatus = "pending" | "running" | "done" | "failed" | "interrupted";
+export type IntentStatus = "pending" | "running" | "done" | "failed" | "interrupted" | "stopped";
 export type Author = "user" | "planner" | "worker" | "engine";
 export type EdgeKind = "spawns" | "yields" | "derived_from" | "informs" | "summarizes";
 export type Role = "planner" | "worker";
@@ -48,6 +48,24 @@ export interface Run {
 	status: "active" | "ended";
 	started_at: number;
 	ended_at: number | null;
+	/** The subagent's final reply (or its last output when aborted). */
+	output: string | null;
+}
+
+export type CommandKind = "kill" | "steer";
+
+/** A kill/steer request written by a tool (any session) and carried out by the engine. */
+export interface Command {
+	id: number;
+	goal_id: string;
+	kind: CommandKind;
+	intent_id: string;
+	body: string;
+	/** Who asked: "planner" or "main". */
+	author: string;
+	created_at: number;
+	result: string | null;
+	done_at: number | null;
 }
 
 export interface Snapshot {
@@ -84,7 +102,7 @@ CREATE TABLE IF NOT EXISTS goals(id TEXT PRIMARY KEY, prompt TEXT NOT NULL,
 CREATE UNIQUE INDEX IF NOT EXISTS goals_single ON goals((1));
 CREATE TABLE IF NOT EXISTS nodes(id TEXT PRIMARY KEY, goal_id TEXT NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
   kind TEXT NOT NULL CHECK(kind IN ('goal','intent','fact','hint','digest')),
-  content TEXT NOT NULL, status TEXT CHECK(status IS NULL OR status IN ('pending','running','done','failed','interrupted')),
+  content TEXT NOT NULL, status TEXT CHECK(status IS NULL OR status IN ('pending','running','done','failed','interrupted','stopped')),
   author TEXT NOT NULL CHECK(author IN ('user','planner','worker','engine')), created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS edges(goal_id TEXT NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
   from_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE, to_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
@@ -92,6 +110,9 @@ CREATE TABLE IF NOT EXISTS edges(goal_id TEXT NOT NULL REFERENCES goals(id) ON D
 CREATE TABLE IF NOT EXISTS runs(token TEXT PRIMARY KEY, goal_id TEXT NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
   generation INTEGER NOT NULL, role TEXT NOT NULL CHECK(role IN ('planner','worker')), intent_id TEXT,
   status TEXT NOT NULL CHECK(status IN ('active','ended')), started_at INTEGER NOT NULL, ended_at INTEGER);
+CREATE TABLE IF NOT EXISTS commands(id INTEGER PRIMARY KEY AUTOINCREMENT, goal_id TEXT NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL CHECK(kind IN ('kill','steer')), intent_id TEXT NOT NULL, body TEXT NOT NULL, author TEXT NOT NULL,
+  created_at INTEGER NOT NULL, result TEXT, done_at INTEGER);
 `;
 
 export class GraphStore {
@@ -238,6 +259,7 @@ export class GraphStore {
 			status: "active",
 			started_at: Date.now(),
 			ended_at: null,
+			output: null,
 		};
 		this.#db
 			.query(
@@ -252,8 +274,42 @@ export class GraphStore {
 		return this.#db.query("SELECT * FROM runs ORDER BY started_at, rowid").all() as Run[];
 	}
 
-	endRun(token: string): void {
-		this.#db.query("UPDATE runs SET status = 'ended', ended_at = ? WHERE token = ? AND status = 'active'").run(Date.now(), token);
+	endRun(token: string, output?: string): void {
+		this.#db
+			.query("UPDATE runs SET status = 'ended', ended_at = ?, output = COALESCE(?, output) WHERE token = ? AND status = 'active'")
+			.run(Date.now(), output ?? null, token);
+	}
+
+	/** Nodes an intent yielded (its facts), oldest first. */
+	yieldsOf(intentId: string): GraphNode[] {
+		return this.#db
+			.query("SELECT nodes.* FROM edges JOIN nodes ON nodes.id = edges.to_id WHERE edges.from_id = ? AND edges.kind = 'yields' ORDER BY nodes.created_at, nodes.rowid")
+			.all(intentId) as GraphNode[];
+	}
+
+	/** Worker runs of an intent, oldest first (an intent can run again after resume). */
+	runsForIntent(intentId: string): Run[] {
+		return this.#db.query("SELECT * FROM runs WHERE intent_id = ? ORDER BY started_at, rowid").all(intentId) as Run[];
+	}
+
+	addCommand(kind: CommandKind, intentId: string, body: string, author: string): Command {
+		const goal = this.#requireGoal();
+		const id = this.#db
+			.query("INSERT INTO commands(goal_id,kind,intent_id,body,author,created_at) VALUES (?,?,?,?,?,?) RETURNING id")
+			.get(goal.id, kind, intentId, body, author, Date.now()) as { id: number };
+		return this.getCommand(id.id) as Command;
+	}
+
+	getCommand(id: number): Command | undefined {
+		return (this.#db.query("SELECT * FROM commands WHERE id = ?").get(id) as Command | null) ?? undefined;
+	}
+
+	pendingCommands(): Command[] {
+		return this.#db.query("SELECT * FROM commands WHERE done_at IS NULL ORDER BY id").all() as Command[];
+	}
+
+	finishCommand(id: number, result: string): void {
+		this.#db.query("UPDATE commands SET result = ?, done_at = ? WHERE id = ?").run(result, Date.now(), id);
 	}
 
 	endAllRuns(): void {
@@ -293,8 +349,28 @@ export function openStore(dbPath: string): GraphStore {
 	const db = new Database(dbPath, { create: true });
 	db.exec("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;");
 	db.exec(SCHEMA);
-	// Databases created before transcripts were recorded lack runs.agent_id.
+	migrate(db);
+	return new GraphStore(db);
+}
+
+/** Bring databases written by older versions up to the current schema. */
+function migrate(db: Database): void {
 	const runColumns = db.query("PRAGMA table_info(runs)").all() as Array<{ name: string }>;
 	if (!runColumns.some(c => c.name === "agent_id")) db.exec("ALTER TABLE runs ADD COLUMN agent_id TEXT");
-	return new GraphStore(db);
+	if (!runColumns.some(c => c.name === "output")) db.exec("ALTER TABLE runs ADD COLUMN output TEXT");
+	// The intent status CHECK gained 'stopped'; SQLite cannot alter a CHECK, so the table is rebuilt.
+	const nodes = db.query("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'nodes'").get() as { sql: string } | null;
+	if (nodes && !nodes.sql.includes("'stopped'")) {
+		db.exec("PRAGMA foreign_keys=OFF");
+		try {
+			db.transaction(() => {
+				db.exec(nodes.sql.replace(/CREATE TABLE (IF NOT EXISTS )?nodes/, "CREATE TABLE nodes_migrated").replace("'interrupted')", "'interrupted','stopped')"));
+				db.exec("INSERT INTO nodes_migrated SELECT * FROM nodes");
+				db.exec("DROP TABLE nodes");
+				db.exec("ALTER TABLE nodes_migrated RENAME TO nodes");
+			}).immediate();
+		} finally {
+			db.exec("PRAGMA foreign_keys=ON");
+		}
+	}
 }

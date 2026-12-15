@@ -115,7 +115,7 @@ function toneOf(node: GraphNode): Tone {
 	const status = node.status;
 	if (status === "running") return "accent";
 	if (status === "failed") return "error";
-	if (status === "pending" || status === "interrupted") return "muted";
+	if (status === "pending" || status === "interrupted" || status === "stopped") return "muted";
 	if (node.kind === "goal") return "bold";
 	if (node.kind === "fact" || node.kind === "digest") return "muted";
 	return "plain";

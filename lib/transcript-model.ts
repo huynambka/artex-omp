@@ -5,13 +5,16 @@ export type TranscriptItem =
 	| { kind: "text"; text: string }
 	| { kind: "thinking"; text: string }
 	| { kind: "tool"; id: string; name: string; input: unknown; summary: string }
-	| { kind: "result"; toolCallId: string; name: string; text: string; isError: boolean };
+	| { kind: "result"; toolCallId: string; name: string; text: string; isError: boolean }
+	/** A message delivered into the running agent (ARTEX steering arrives this way, as omp IRC). */
+	| { kind: "incoming"; from: string; text: string };
 
 export type ToolStatus = "running" | "completed" | "failed";
 
 export type Step =
 	| { kind: "thinking" | "message"; text: string }
-	| { kind: "tool"; id: string; name: string; input: unknown; output: string | null; status: ToolStatus };
+	| { kind: "tool"; id: string; name: string; input: unknown; output: string | null; status: ToolStatus }
+	| { kind: "incoming"; from: string; text: string };
 
 function record(value: unknown): Record<string, unknown> | undefined {
 	return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
@@ -51,6 +54,11 @@ export function parseTranscript(jsonl: string): TranscriptItem[] {
 		} catch {
 			continue; // a line still being written
 		}
+		if (entry?.type === "custom_message" && entry.customType === "irc:incoming") {
+			const details = record(entry.details);
+			items.push({ kind: "incoming", from: str(details?.from) || "agent", text: str(details?.message) || blockText(entry.content) });
+			continue;
+		}
 		if (entry?.type !== "message") continue;
 		const message = record(entry.message);
 		const role = message?.role;
@@ -86,6 +94,8 @@ export function buildSteps(items: TranscriptItem[]): { assignment: string | null
 	for (const item of items) {
 		if (item.kind === "user") {
 			assignment ??= item.text;
+		} else if (item.kind === "incoming") {
+			steps.push({ kind: "incoming", from: item.from, text: item.text });
 		} else if (item.kind === "thinking" || item.kind === "text") {
 			const kind = item.kind === "text" ? "message" : "thinking";
 			const last = steps.at(-1);

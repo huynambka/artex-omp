@@ -5,8 +5,8 @@ import type { TranscriptItem } from "../../lib/transcript-model";
 import type { TranscriptPayload, WebPayload } from "../../lib/web";
 import { AgentTimeline, duration } from "./transcript/AgentTimeline";
 
-const MARK = { running: "◉", done: "✓", failed: "✗", interrupted: "◌" } as const;
-const TONE = { running: "info", done: "success", failed: "destructive", interrupted: "warning" } as const;
+const MARK = { running: "◉", done: "✓", failed: "✗", interrupted: "◌", stopped: "■" } as const;
+const TONE = { running: "info", done: "success", failed: "destructive", interrupted: "warning", stopped: "warning" } as const;
 
 type Load = { state: "loading" } | { state: "error"; message: string } | { state: "ready"; items: TranscriptItem[] };
 

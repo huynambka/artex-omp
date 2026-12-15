@@ -94,6 +94,11 @@ export function transcriptLines(items: TranscriptItem[], width: number, style: T
 			case "thinking":
 				rows.push(style.muted(`∴ thinking (${item.text.length} chars)`));
 				break;
+			case "incoming":
+				rows.push(style.bold(`✉ message from ${item.from}`));
+				indent(wrap(item.text, w - 2), "  ", style.accent);
+				rows.push("");
+				break;
 			case "tool":
 				indent(wrap(`→ ${item.name}  ${item.summary}`, w), "", style.accent);
 				break;

@@ -1,5 +1,15 @@
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import { applyChange, type ConfigChange, describeConfig, type Effort, loadConfig, MAX_WORKERS, parseConfigArgs, saveConfig } from "./config";
+import {
+	applyChange,
+	type ConfigChange,
+	describeConfig,
+	type Effort,
+	formatHeartbeat,
+	loadConfig,
+	MAX_WORKERS,
+	parseConfigArgs,
+	saveConfig,
+} from "./config";
 import {
 	effortRows,
 	type ModelEntry,
@@ -17,6 +27,7 @@ import { fitAnsi } from "./view";
 const SESSION_MODEL = "(session model)";
 const DEFAULT_EFFORT = "(model default)";
 const DONE = "Done";
+const HEARTBEAT_CHOICES = ["1m", "2m", "5m", "10m", "15m", "30m", "60m"];
 
 /** A model name as the user typed it → the exact `provider/id` omp resolves it to. */
 function resolveModel(ctx: ExtensionContext, spec: string): string {
@@ -165,6 +176,13 @@ async function interactive(ctx: ExtensionContext): Promise<void> {
 				async () => {
 					const choice = await ctx.ui.select(`Parallel workers (current: ${cfg.workers})`, Array.from({ length: MAX_WORKERS }, (_, i) => String(i + 1)));
 					return choice === undefined ? undefined : { kind: "workers", value: Number(choice) };
+				},
+			],
+			[
+				`Planner heartbeat: ${formatHeartbeat(cfg.heartbeatSeconds)}`,
+				async () => {
+					const choice = await ctx.ui.select(`Planner heartbeat (current: ${formatHeartbeat(cfg.heartbeatSeconds)})`, HEARTBEAT_CHOICES);
+					return choice === undefined ? undefined : { kind: "heartbeat", value: Number.parseInt(choice, 10) * 60 };
 				},
 			],
 			[`Planner model: ${cfg.planner.model ?? SESSION_MODEL}`, () => pickModel(ctx, "planner")],

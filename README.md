@@ -33,12 +33,33 @@ Typing `/artex ` suggests subcommands; `/artex config …` suggests each next wo
 ```text
 /artex config show
 /artex config workers 3                                 # 1-8 workers at once (default 2)
+/artex config heartbeat 10m                             # planner heartbeat, 60s-24h (default 10m, as in ARTEX)
 /artex config planner model anthropic/claude-opus-5-5   # any model omp resolves; stored as provider/id
 /artex config worker effort low                         # off | minimal | low | medium | high | xhigh | max
 /artex config worker model default                      # back to the session's model
 ```
 
-Settings live in `.omp/artex/config.json` in the project. A change applies to the next agent that starts (the worker count to the next round); running agents keep theirs. With no model set, an agent uses the model of its custom `.omp/agents` file if it names one, otherwise the session's current model.
+Settings live in `.omp/artex/config.json` in the project. A change applies to the next agent that starts (the worker count whenever a worker slot frees up); running agents keep theirs. With no model set, an agent uses the model of its custom `.omp/agents` file if it names one, otherwise the session's current model.
+
+## How a goal runs
+
+Like ARTEX, the engine is event-driven and the planner works alongside the workers:
+
+- The planner runs when the goal starts or resumes, when workers finish (bursts within 800 ms become one round), when you add a hint, and on a heartbeat when nothing else woke it for the configured time. It never runs twice at once.
+- Pending intents go to free worker slots as soon as they exist, also while the planner is still planning.
+- When the planner resolves the goal, running workers are stopped. When a round ends with nothing pending, nothing running and no verdict, the goal is blocked. After 60 planner rounds the goal stops (`/artex resume` continues).
+
+Tools for following and steering workers (the main session, the planner and workers can all read; only the planner and the main session can kill or steer):
+
+| Tool | Does |
+|---|---|
+| `artex_worker_output` | An intent's final worker output (its latest message while it runs) and the facts it wrote |
+| `artex_worker_trace` | The worker's steps: summaries, steps matching `q`, or the full content of up to 5 `step_ids` |
+| `artex_worker_search` | Keyword search over every worker's trace in the goal |
+| `artex_work_kill` | Stop a running intent or cancel a pending one; it becomes `stopped` with a fact saying who and why |
+| `artex_work_steer` | Send a correction into a running worker; it reads it before its next action, without losing progress |
+
+Steering goes through omp's agent messaging (the same delivery as writing to `agent://<id>`), so the worker sees it as a message from `ArtexPlanner` or `ArtexUser`. Ask the main agent, for example "kill the ARTEX worker that is stuck on X" or "tell the running worker to skip the tests".
 
 ## Prompts
 
@@ -51,4 +72,4 @@ BUN_BE_BUN=1 omp run build:web   # rebuild web/dist
 BUN_BE_BUN=1 omp run test
 ```
 
-Workers run as omp subagents without an approval prompt (subagents use `tools.approvalMode: yolo`); per-tool `deny` policies still apply. The extension uses omp exports that are not part of the documented extension API (`runSubprocess`, `discoverAgents`), verified against omp 19.6.1.
+Workers run as omp subagents without an approval prompt (subagents use `tools.approvalMode: yolo`); per-tool `deny` policies still apply. The extension uses omp exports that are not part of the documented extension API (`runSubprocess`, `discoverAgents`, `AgentRegistry` and `AgentSession.deliverIrcMessage` for steering), verified against omp 19.6.1.

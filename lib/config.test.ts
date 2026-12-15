@@ -19,7 +19,7 @@ describe("config file", () => {
 	test("missing file gives defaults; saved config reads back", () => {
 		const cwd = tmp();
 		expect(loadConfig(cwd)).toEqual(DEFAULT_CONFIG);
-		const cfg = { workers: 4, planner: { model: "anthropic/claude-opus-5-5", effort: "high" as const }, worker: { effort: "low" as const } };
+		const cfg = { workers: 4, heartbeatSeconds: 300, planner: { model: "anthropic/claude-opus-5-5", effort: "high" as const }, worker: { effort: "low" as const } };
 		saveConfig(cwd, cfg);
 		expect(loadConfig(cwd)).toEqual(cfg);
 	});
@@ -27,14 +27,22 @@ describe("config file", () => {
 	test("hand-edited invalid values fall back field by field", () => {
 		const cwd = tmp();
 		fs.mkdirSync(path.dirname(configPath(cwd)), { recursive: true });
-		fs.writeFileSync(configPath(cwd), JSON.stringify({ workers: 99, planner: { model: "", effort: "turbo" }, worker: { model: "x/y" } }));
-		expect(loadConfig(cwd)).toEqual({ workers: 8, planner: {}, worker: { model: "x/y" } });
+		fs.writeFileSync(configPath(cwd), JSON.stringify({ workers: 99, heartbeatSeconds: 5, planner: { model: "", effort: "turbo" }, worker: { model: "x/y" } }));
+		expect(loadConfig(cwd)).toEqual({ workers: 8, heartbeatSeconds: 60, planner: {}, worker: { model: "x/y" } });
 		fs.writeFileSync(configPath(cwd), "{not json");
 		expect(loadConfig(cwd)).toEqual(DEFAULT_CONFIG);
 	});
 });
 
 describe("parseConfigArgs / applyChange", () => {
+	test("heartbeat takes seconds or minutes within 60s-24h", () => {
+		expect(parseConfigArgs(["heartbeat", "600"])).toEqual({ kind: "heartbeat", value: 600 });
+		expect(parseConfigArgs(["heartbeat", "15m"])).toEqual({ kind: "heartbeat", value: 900 });
+		expect(() => parseConfigArgs(["heartbeat", "30"])).toThrow(/60-86400/);
+		expect(() => parseConfigArgs(["heartbeat", "soon"])).toThrow(ArtexError);
+		expect(applyChange(DEFAULT_CONFIG, { kind: "heartbeat", value: 120 }).heartbeatSeconds).toBe(120);
+	});
+
 	test("workers must be 1-8", () => {
 		expect(parseConfigArgs(["workers", "3"])).toEqual({ kind: "workers", value: 3 });
 		expect(() => parseConfigArgs(["workers", "0"])).toThrow(ArtexError);

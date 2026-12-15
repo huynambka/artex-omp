@@ -14,7 +14,7 @@ type Option = [label: string, description: string];
 const TOP: Option[] = [
 	["show", "Agents and transcripts in the TUI"],
 	["web", "Open the web view (graph + agents)"],
-	["config", "Parallel workers, planner/worker model and effort"],
+	["config", "Parallel workers, planner heartbeat, planner/worker model and effort"],
 	["hint", "Send the planner a hint: hint <text>"],
 	["stop", "Stop the goal, keep the graph"],
 	["resume", "Continue a stopped goal"],
@@ -24,6 +24,7 @@ const TOP: Option[] = [
 const CONFIG: Option[] = [
 	["show", "Print the current config"],
 	["workers", `Workers running in parallel (1-${MAX_WORKERS})`],
+	["heartbeat", "Planner round when nothing else woke it for this long (seconds or Nm)"],
 	["planner", "Planner model / effort"],
 	["worker", "Worker model / effort"],
 ];
@@ -55,6 +56,9 @@ export function artexCompletions(prefix: string, modelKeys: () => string[]): Com
 	if (done.length === 1) return options(done, partial, CONFIG, false);
 	if (role === "workers" && done.length === 2) {
 		return options(done, partial, Array.from({ length: MAX_WORKERS }, (_, i): Option => [String(i + 1), i === 0 ? "worker" : "workers"]), true);
+	}
+	if (role === "heartbeat" && done.length === 2) {
+		return options(done, partial, ["1m", "2m", "5m", "10m", "15m", "30m", "60m"].map((v): Option => [v, v === "10m" ? "default (ARTEX)" : ""]), true);
 	}
 	if (role !== "planner" && role !== "worker") return null;
 	if (done.length === 2) return options(done, partial, ROLE_FIELDS, false);

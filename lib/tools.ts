@@ -1,8 +1,20 @@
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
-import { ArtexError, type GraphNode, type GraphStore, type IntentStatus, type NewEdge, type NodeKind, type Role, type Run } from "./store";
+import {
+	ArtexError,
+	type CommandKind,
+	type GraphNode,
+	type GraphStore,
+	type IntentStatus,
+	type NewEdge,
+	type NodeKind,
+	type Role,
+	type Run,
+} from "./store";
+import { TranscriptReader, transcriptFile } from "./transcript";
+import { lastMessage, matches, renderTrace, type TraceQuery, traceSteps } from "./worker-trace";
 
 export const NODE_KINDS = ["goal", "intent", "fact", "hint", "digest"] as const;
-export const INTENT_STATUSES = ["pending", "running", "done", "failed", "interrupted"] as const;
+export const INTENT_STATUSES = ["pending", "running", "done", "failed", "interrupted", "stopped"] as const;
 const SUBMIT_KINDS = ["intent", "fact", "digest"] as const;
 const ALLOWED: Record<Role, readonly NodeKind[]> = { planner: ["intent", "digest"], worker: ["fact"] };
 const MAX_CONTENT = 4000;
@@ -127,6 +139,100 @@ export function resolveGoal(
 	return `ok: goal ${params.status}`;
 }
 
+/** The calling agent as the tools see it: omp's `ctx.agent`. */
+export interface Caller {
+	kind?: string;
+	name?: string;
+}
+
+function intentOf(store: GraphStore, intentId: string): GraphNode {
+	const node = store.getNode(intentId);
+	if (!node || node.kind !== "intent" || node.goal_id !== store.getGoal()?.id) throw new ArtexError(`no intent ${intentId} in the current goal`);
+	return node;
+}
+
+function latestWorkerRun(store: GraphStore, intentId: string): Run | undefined {
+	return store.runsForIntent(intentId).filter(r => r.role === "worker").at(-1);
+}
+
+/** ARTEX get_worker_output: the intent's final conclusion, or its latest message while it still runs. */
+export function workerOutput(store: GraphStore, cwd: string, reader: TranscriptReader, intentId: string): string {
+	const intent = intentOf(store, intentId);
+	const run = latestWorkerRun(store, intentId);
+	const lines = [`intent ${intent.id} [${intent.status}]: ${intent.content}`];
+	if (!run) return [...lines, "(no worker has run this intent yet)"].join("\n");
+	const items = run.agent_id ? reader.read(transcriptFile(cwd, run.goal_id, run.agent_id)) : [];
+	const runs = store.runsForIntent(intentId).length;
+	lines.push(`worker ${run.agent_id ?? "(unknown)"} · ${run.status}${runs > 1 ? ` · run ${runs} of this intent` : ""}`);
+	if (run.status === "active") lines.push("", "Latest message (still running):", lastMessage(items) ?? "(none yet)");
+	else lines.push("", "Final output:", run.output?.trim() || lastMessage(items) || "(empty)");
+	const facts = store.yieldsOf(intent.id);
+	if (facts.length) lines.push("", "Facts written:", ...facts.map(f => `- ${f.id}: ${clip(f.content, 300)}`));
+	return lines.join("\n");
+}
+
+/** ARTEX get_worker_trace over the intent's latest worker run. */
+export function workerTrace(store: GraphStore, cwd: string, reader: TranscriptReader, intentId: string, query: TraceQuery): string {
+	intentOf(store, intentId);
+	const run = latestWorkerRun(store, intentId);
+	if (!run?.agent_id) return "(no worker transcript for this intent yet)";
+	return renderTrace(traceSteps(reader.read(transcriptFile(cwd, run.goal_id, run.agent_id))), query);
+}
+
+/** ARTEX search_all_worker_traces: matching step summaries across every worker run of the goal. */
+export function workerSearch(store: GraphStore, cwd: string, reader: TranscriptReader, q: string, limit = 100): string {
+	const goal = store.getGoal();
+	if (!goal) return "ARTEX: no active goal.";
+	const needle = q.trim();
+	if (!needle) throw new ArtexError("q is required");
+	const hits: string[] = [];
+	for (const run of store.listRuns()) {
+		if (run.role !== "worker" || !run.agent_id || !run.intent_id) continue;
+		for (const step of traceSteps(reader.read(transcriptFile(cwd, goal.id, run.agent_id)))) {
+			if (matches(step, needle)) hits.push(`intent ${run.intent_id} step ${step.id}: ${step.summary}`);
+		}
+	}
+	const max = Math.min(Math.max(limit, 1), 500);
+	if (hits.length === 0) return `(no worker step matches "${needle}")`;
+	return [...hits.slice(0, max), ...(hits.length > max ? [`(${hits.length - max} more; raise limit)`] : [])].join("\n");
+}
+
+const COMMAND_TIMEOUT_MS = 10_000;
+const COMMAND_POLL_MS = 150;
+
+/**
+ * Queue a kill/steer for the engine (it owns the workers; a tool may run in another session) and wait for
+ * the outcome. Planner: needs its run_token. Main session: allowed directly. Workers and others: refused.
+ */
+export async function requestCommand(
+	store: GraphStore,
+	caller: Caller,
+	kind: CommandKind,
+	params: { intent_id: string; text: string; run_token?: string },
+	signal?: AbortSignal,
+): Promise<string> {
+	let author: string;
+	if (caller.kind === "main") author = "main";
+	else if (roleOf(caller.name) === "planner") {
+		if (!params.run_token) throw new ArtexError("run_token is required");
+		requireRun(store, caller.name, params.run_token, "planner");
+		author = "planner";
+	} else throw new ArtexError(`only the planner or the main session may ${kind} work (agent: ${caller.name ?? "unknown"})`);
+	if (store.getGoal()?.status !== "running") throw new ArtexError(`the goal is ${store.getGoal()?.status ?? "missing"}; nothing is running`);
+	intentOf(store, params.intent_id);
+	const text = params.text.trim();
+	if (!text) throw new ArtexError(kind === "kill" ? "reason is required" : "message is required");
+	const command = store.addCommand(kind, params.intent_id, text, author);
+	const deadline = Date.now() + COMMAND_TIMEOUT_MS;
+	while (Date.now() < deadline && !signal?.aborted) {
+		const current = store.getCommand(command.id);
+		if (!current) return "dropped: the goal was removed";
+		if (current.done_at !== null && current.result !== "processing") return current.result ?? "done";
+		await Bun.sleep(COMMAND_POLL_MS);
+	}
+	return "queued: the engine has not carried it out yet";
+}
+
 export function registerGraphTools(pi: ExtensionAPI, getStore: (cwd: string) => GraphStore): void {
 	const z = pi.zod;
 	const text = (out: string) => ({ content: [{ type: "text" as const, text: out }] });
@@ -218,6 +324,86 @@ export function registerGraphTools(pi: ExtensionAPI, getStore: (cwd: string) => 
 		approval: "write",
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			return text(resolveGoal(getStore(ctx.cwd), ctx.agent?.name, params));
+		},
+	});
+
+	const reader = new TranscriptReader();
+
+	pi.registerTool({
+		name: "artex_worker_output",
+		label: "ARTEX worker output",
+		description:
+			"Final output of the worker that ran an intent (its latest message while it still runs), plus the facts it wrote. Use it to see how an intent ended before re-dispatching, killing or steering it.",
+		parameters: z.object({ intent_id: z.string() }),
+		loadMode: "essential",
+		approval: "read",
+		async execute(_id, params, _signal, _onUpdate, ctx) {
+			return text(workerOutput(getStore(ctx.cwd), ctx.cwd, reader, params.intent_id));
+		},
+	});
+
+	pi.registerTool({
+		name: "artex_worker_trace",
+		label: "ARTEX worker trace",
+		description: [
+			"The execution process of the worker on an intent (artex_worker_output gives only the conclusion). Thinking is excluded. Three usages:",
+			"(1) intent_id only: one summary line per step (≤100 chars) with its step id;",
+			"(2) intent_id + q: only the steps whose summary or full content matches q;",
+			"(3) intent_id + step_ids: full content of those steps, at most 5 per call.",
+			"Typical flow: find step ids with (1) or (2), then read them with (3).",
+		].join("\n"),
+		parameters: z.object({
+			intent_id: z.string(),
+			q: z.string().optional(),
+			step_ids: z.array(z.number().int().min(1)).optional(),
+			limit: z.number().int().min(1).max(500).optional(),
+		}),
+		loadMode: "essential",
+		approval: "read",
+		async execute(_id, params, _signal, _onUpdate, ctx) {
+			const { intent_id, ...query } = params;
+			return text(workerTrace(getStore(ctx.cwd), ctx.cwd, reader, intent_id, query));
+		},
+	});
+
+	pi.registerTool({
+		name: "artex_worker_search",
+		label: "ARTEX worker search",
+		description:
+			"Keyword search across the traces of every worker run in the goal. Use it when facts miss a raw detail (a path, value or error) an earlier worker saw. Returns matching step summaries with intent ids; read them with artex_worker_trace.",
+		parameters: z.object({ q: z.string().min(1), limit: z.number().int().min(1).max(500).optional() }),
+		loadMode: "essential",
+		approval: "read",
+		async execute(_id, params, _signal, _onUpdate, ctx) {
+			return text(workerSearch(getStore(ctx.cwd), ctx.cwd, reader, params.q, params.limit));
+		},
+	});
+
+	pi.registerTool({
+		name: "artex_work_kill",
+		label: "ARTEX kill work",
+		description:
+			"Planner or main session: stop a running (or cancel a pending) intent whose direction is wrong or no longer worth it. The intent becomes `stopped` and is not run again; a fact records who stopped it and why. Check it first with artex_worker_output or artex_worker_trace. The planner passes its run_token.",
+		parameters: z.object({ intent_id: z.string(), reason: z.string().min(1).max(MAX_CONTENT), run_token: z.string().optional() }),
+		loadMode: "essential",
+		approval: "write",
+		async execute(_id, params, signal, _onUpdate, ctx) {
+			const out = await requestCommand(getStore(ctx.cwd), ctx.agent ?? {}, "kill", { ...params, text: params.reason }, signal);
+			return text(out);
+		},
+	});
+
+	pi.registerTool({
+		name: "artex_work_steer",
+		label: "ARTEX steer work",
+		description:
+			"Planner or main session: send a course correction into a running intent's worker without interrupting it or losing progress; it reads the message before its next action. For corrections within the intent ('stop doing X, focus on Y'); when the whole direction is wrong, use artex_work_kill and add a new intent instead. The planner passes its run_token.",
+		parameters: z.object({ intent_id: z.string(), message: z.string().min(1).max(MAX_CONTENT), run_token: z.string().optional() }),
+		loadMode: "essential",
+		approval: "write",
+		async execute(_id, params, signal, _onUpdate, ctx) {
+			const out = await requestCommand(getStore(ctx.cwd), ctx.agent ?? {}, "steer", { ...params, text: params.message }, signal);
+			return text(out);
 		},
 	});
 }

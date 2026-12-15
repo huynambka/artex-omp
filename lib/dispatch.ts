@@ -1,7 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { bundledAgent, pickAgent } from "./agents";
 import { loadConfig } from "./config";
-import type { DispatchRequest, DispatchResult, Dispatcher } from "./engine";
+import type { DispatchRequest, DispatchResult, Dispatcher, Steerer } from "./engine";
 import { transcriptDir } from "./transcript";
 
 interface SubprocessProgress {
@@ -28,6 +28,33 @@ interface HostApi {
 	discoverAgents(cwd: string): Promise<{ agents: unknown[] }>;
 	runSubprocess(options: Record<string, unknown>): Promise<SubprocessResult>;
 	settings: unknown;
+	AgentRegistry?: { global(): AgentRegistryLike };
+}
+
+/** omp's message shape for `AgentSession.deliverIrcMessage` (what `agent://<id>` writes go through). */
+interface IrcMessage {
+	id: string;
+	from: string;
+	to: string;
+	body: string;
+	ts: number;
+}
+
+interface AgentRegistryLike {
+	get(id: string): { session?: { deliverIrcMessage?(message: IrcMessage): Promise<string> } | null } | undefined;
+}
+
+/**
+ * Steering through omp's agent registry: runSubprocess registers every subagent under its id, and its live
+ * session takes the same messages `agent://<id>` writes deliver (read before the agent's next action).
+ */
+export function createSteerer(pi: ExtensionAPI): Steerer {
+	const host = pi.pi as unknown as HostApi;
+	return async (agentId, from, body) => {
+		const session = host.AgentRegistry?.global().get(agentId)?.session;
+		if (!session?.deliverIrcMessage) throw new Error(`${agentId} has no live session`);
+		return session.deliverIrcMessage({ id: crypto.randomUUID(), from, to: agentId, body, ts: Date.now() });
+	};
 }
 
 function progressLine(p: SubprocessProgress): string {

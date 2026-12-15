@@ -1,6 +1,6 @@
 import { ArrowDown } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { type AgentRow, agentRows, agentState, agentTask } from "../../lib/agent-state";
+import { type AgentRow, agentRows, agentState, agentTask, busyMs } from "../../lib/agent-state";
 import type { TranscriptItem } from "../../lib/transcript-model";
 import type { TranscriptPayload, WebPayload } from "../../lib/web";
 import { AgentTimeline, duration } from "./transcript/AgentTimeline";
@@ -10,7 +10,9 @@ const TONE = { running: "info", done: "success", failed: "destructive", interrup
 
 type Load = { state: "loading" } | { state: "error"; message: string } | { state: "ready"; items: TranscriptItem[] };
 
-/** The selected agent's transcript, fetched again whenever the server pushes a change. */
+const ROLE = { planner: "Planner", worker: "Worker" } as const;
+
+/** The selected row's transcript (the merged rounds for the planner), fetched again whenever the server pushes a change. */
 function useTranscript(token: string, agentId: string | null, version: unknown): { load: Load; retry: () => void } {
 	const [load, setLoad] = useState<Load>({ state: "loading" });
 	const [attempt, setAttempt] = useState(0);
@@ -49,33 +51,61 @@ function useNow(): number {
 	return now;
 }
 
-function AgentList({ rows, selected, onSelect, now }: { rows: AgentRow[]; selected: string | null; onSelect: (id: string) => void; now: number }) {
-	if (rows.length === 0) return <p className="muted agent-empty">No agents yet. The planner starts as soon as the goal runs.</p>;
+function AgentItem({ row, selected, onSelect, now }: { row: AgentRow; selected: boolean; onSelect: (key: string) => void; now: number }) {
+	const state = agentState(row);
+	const running = state === "running";
 	return (
-		<ul className="agent-list" aria-label="Agents">
-			{rows.map(row => {
-				const state = agentState(row);
-				const id = row.run.agent_id ?? row.run.token;
-				return (
-					<li key={row.run.token}>
-						<button type="button" className="agent-item" aria-current={id === selected ? "true" : undefined} onClick={() => onSelect(id)}>
-							<span className="row">
-								<span className={`agent-mark tone-${TONE[state]}`} aria-label={state}>
-									{MARK[state]}
-								</span>
-								<span className="agent-role">{row.run.role}</span>
-								<span className="mono truncate muted" title={id}>
-									{id}
-								</span>
-								<span className="tabular muted agent-time">{duration((row.run.ended_at ?? now) - row.run.started_at)}</span>
-							</span>
-							<span className="agent-task">{agentTask(row)}</span>
-							{row.live && <span className="agent-live truncate">{row.live.lastLine}</span>}
-						</button>
-					</li>
-				);
-			})}
-		</ul>
+		<li>
+			<button type="button" className="agent-item" aria-current={selected ? "true" : undefined} onClick={() => onSelect(row.key)}>
+				<span className="row">
+					<span className={`agent-mark tone-${TONE[state]}${running ? " pulse" : ""}`} aria-label={state}>
+						{MARK[state]}
+					</span>
+					<span className="agent-role">{ROLE[row.role]}</span>
+					{row.role === "planner" ? (
+						<span className="badge badge-outline tabular">
+							{row.runs.length} {row.runs.length === 1 ? "round" : "rounds"}
+						</span>
+					) : (
+						<span className="mono truncate muted" title={row.key}>
+							{row.key.replace(/^ArtexWorker/, "")}
+						</span>
+					)}
+					<span className="tabular muted agent-time" title="Time spent working">
+						{duration(busyMs(row, now))}
+					</span>
+				</span>
+				<span className={row.role === "planner" ? "agent-task muted" : "agent-task"}>
+					{row.role === "planner" ? "Plans intents and judges the goal" : agentTask(row)}
+				</span>
+				{running && row.live && <span className="agent-live truncate">{row.live.lastLine}</span>}
+			</button>
+		</li>
+	);
+}
+
+function AgentList({ rows, selected, onSelect, now }: { rows: AgentRow[]; selected: string | null; onSelect: (key: string) => void; now: number }) {
+	if (rows.length === 0) return <p className="muted agent-empty">No agents yet. The planner starts as soon as the goal runs.</p>;
+	const running = rows.filter(r => agentState(r) === "running");
+	const finished = rows.filter(r => agentState(r) !== "running");
+	const group = (title: string, items: AgentRow[]) =>
+		items.length > 0 && (
+			<section className="agent-group" aria-label={title}>
+				<h4 className="agent-group-title">
+					{title} <span className="tabular">{items.length}</span>
+				</h4>
+				<ul className="agent-list">
+					{items.map(row => (
+						<AgentItem key={row.key} row={row} selected={row.key === selected} onSelect={onSelect} now={now} />
+					))}
+				</ul>
+			</section>
+		);
+	return (
+		<>
+			{group("Running", running)}
+			{group("Finished", finished)}
+		</>
 	);
 }
 
@@ -86,10 +116,11 @@ export function AgentsPage({ token, payload, selected, onSelect }: { token: stri
 		[snapshot, payload.agents],
 	);
 	const now = useNow();
-	// No choice yet: follow the newest agent.
-	const current = rows.find(r => (r.run.agent_id ?? r.run.token) === selected) ?? rows.at(-1);
-	const currentId = current ? (current.run.agent_id ?? current.run.token) : null;
-	const { load, retry } = useTranscript(token, current?.run.agent_id ?? null, payload);
+	// No choice yet: follow the top row (running agents come first).
+	const current = rows.find(r => r.key === selected) ?? rows[0];
+	const currentId = current?.key ?? null;
+	const recorded = current !== undefined && (current.role === "planner" || current.run.agent_id !== null);
+	const { load, retry } = useTranscript(token, recorded ? currentId : null, payload);
 
 	const scroller = useRef<HTMLDivElement>(null);
 	const [atEnd, setAtEnd] = useState(true);
@@ -103,7 +134,7 @@ export function AgentsPage({ token, payload, selected, onSelect }: { token: stri
 		<div className="body agents-body">
 			<aside className="agents-side" aria-label="Agents">
 				<div className="side-title">
-					Agents <span className="muted">{rows.length}</span>
+					Agents <span className="muted tabular">{rows.length}</span>
 				</div>
 				<AgentList rows={rows} selected={currentId} onSelect={onSelect} now={now} />
 			</aside>
@@ -120,7 +151,7 @@ export function AgentsPage({ token, payload, selected, onSelect }: { token: stri
 						<h2>No agent selected</h2>
 						<p>Agents appear here as the planner and workers start.</p>
 					</div>
-				) : !current.run.agent_id ? (
+				) : !recorded ? (
 					<AgentTimeline row={current} items={[]} now={now} />
 				) : load.state === "loading" ? (
 					<div className="timeline" aria-busy="true">

@@ -5,7 +5,7 @@ import { type ShowStyle, renderShow, renderTabBar, type ShowTab } from "./agents
 import type { Engine } from "./engine";
 import { renderGraphTab } from "./graph-ascii";
 import type { GraphStore } from "./store";
-import { TranscriptReader, transcriptFile } from "./transcript";
+import { agentTranscript, TranscriptReader } from "./transcript";
 
 export function fitAnsi(text: string, width: number): string {
 	if (width <= 0) return "";
@@ -22,14 +22,14 @@ export async function showArtex(ctx: ExtensionContext, store: GraphStore, engine
 	await ctx.ui.custom<undefined>(
 		(ui, theme, _keys, done) => {
 			const reader = new TranscriptReader();
-			/** Selected run token; undefined follows the newest agent. */
+			/** Selected row key; undefined follows the top row (running agents come first). */
 			let selected: string | undefined;
 			let cursor = 0;
 			let count = 0;
 			let scroll = 0;
 			let page = 1;
 			let follow = true;
-			/** Index chosen by a key press, resolved to a run token on the next render. */
+			/** Index chosen by a key press, resolved to a row key on the next render. */
 			let pick: number | undefined;
 			let tab: ShowTab = "agents";
 			// Graph tab scroll and page size (columns, rows).
@@ -69,14 +69,13 @@ export async function showArtex(ctx: ExtensionContext, store: GraphStore, engine
 					const agents = goal ? agentRows(store.listRuns(), store.listNodes({ kind: "intent" }), engine.agents()) : [];
 					count = agents.length;
 					if (pick !== undefined) {
-						selected = agents[pick]?.run.token;
+						selected = agents[pick]?.key;
 						pick = undefined;
 					}
-					const found = selected ? agents.findIndex(a => a.run.token === selected) : -1;
-					cursor = found >= 0 ? found : Math.max(0, agents.length - 1);
+					const found = selected ? agents.findIndex(a => a.key === selected) : -1;
+					cursor = found >= 0 ? found : 0;
 					const row = agents[cursor];
-					const transcript =
-						goal && row?.run.agent_id ? reader.read(transcriptFile(ctx.cwd, goal.id, row.run.agent_id)) : [];
+					const transcript = goal && row ? agentTranscript(ctx.cwd, goal.id, row.key, row.runs, reader) : [];
 					const out = renderShow(
 						{ goal, agents, cursor, transcript, scroll, follow, width, height, now: Date.now() },
 						style,

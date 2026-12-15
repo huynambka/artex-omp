@@ -1,5 +1,5 @@
-import { type AgentRow, type AgentState, agentState, agentTask } from "./agent-state";
-import type { Goal, Run } from "./store";
+import { type AgentRow, type AgentState, agentState, agentTask, busyMs, endedAt, startedAt } from "./agent-state";
+import type { Goal } from "./store";
 import { type TranscriptItem, type TranscriptStyle, transcriptLines, wrap } from "./transcript";
 
 export { type AgentRow, agentState } from "./agent-state";
@@ -50,10 +50,12 @@ function oneLine(text: string): string {
 	return text.replace(/\s+/g, " ").trim();
 }
 
-function seconds(run: Run, now: number): string {
-	const s = Math.max(0, Math.round(((run.ended_at ?? now) - run.started_at) / 1000));
+function seconds(ms: number): string {
+	const s = Math.max(0, Math.round(ms / 1000));
 	return s >= 60 ? `${Math.floor(s / 60)}m${String(s % 60).padStart(2, "0")}s` : `${s}s`;
 }
+
+const ROLE: Record<AgentRow["role"], string> = { planner: "Planner", worker: "Worker" };
 
 const MARK: Record<AgentState, string> = { running: "◉", done: "✓", failed: "✗", interrupted: "◌", stopped: "■" };
 
@@ -66,11 +68,12 @@ function paintState(state: AgentState, text: string, style: ShowStyle): string {
 
 function detailLines(row: AgentRow, width: number, style: ShowStyle, now: number): string[] {
 	const state = agentState(row);
+	const end = endedAt(row);
 	const lines = [
-		style.bold("Details"),
-		`${style.muted("id     ")}${row.run.agent_id ?? "(not recorded)"}`,
-		`${style.muted("status ")}${paintState(state, state, style)} · ${seconds(row.run, now)}`,
-		`${style.muted("start  ")}${new Date(row.run.started_at).toLocaleTimeString()}`,
+		style.bold(`${ROLE[row.role]} details`),
+		`${style.muted("id     ")}${row.role === "planner" ? `${row.runs.length} round${row.runs.length === 1 ? "" : "s"} · now ${row.run.agent_id ?? "?"}` : (row.run.agent_id ?? "(not recorded)")}`,
+		`${style.muted("status ")}${paintState(state, state, style)} · busy ${seconds(busyMs(row, now))}`,
+		`${style.muted("start  ")}${new Date(startedAt(row)).toLocaleTimeString()}${end !== null ? ` · ended ${new Date(end).toLocaleTimeString()}` : ""}`,
 	];
 	if (row.live) lines.push(`${style.muted("now    ")}${oneLine(row.live.lastLine)}`);
 	if (row.intent) lines.push("", style.muted("intent"), ...wrap(oneLine(row.intent.content), width));
@@ -96,21 +99,26 @@ export function renderShow(input: ShowInput, style: ShowStyle, fit: Fit): ShowOu
 	const sep = style.muted("│");
 	const selected = input.agents[input.cursor];
 
-	// Left top: the agent list (two rows per agent), scrolled to keep the cursor visible.
-	const listH = input.agents.length === 0 ? 1 : Math.max(4, Math.min(input.agents.length * 2, Math.floor(bodyH * 0.6)));
+	// Left top: the agent list, running first under its own heading, scrolled to keep the cursor visible.
 	const list: string[] = [];
+	let cursorLine = 0;
 	if (input.agents.length === 0) list.push(style.muted(" No agents have run yet."));
+	const running = input.agents.filter(r => agentState(r) === "running").length;
 	input.agents.forEach((row, i) => {
+		if (i === 0 && running > 0) list.push(style.muted(` Running · ${running}`));
+		if (i === running && i < input.agents.length) list.push(style.muted(` Finished · ${input.agents.length - running}`));
 		const state = agentState(row);
-		const head = ` ${MARK[state]} ${row.run.role.padEnd(7)} ${seconds(row.run, input.now)}`;
-		const sub = `   ${agentTask(row)}`;
+		const head = ` ${MARK[state]} ${ROLE[row.role].padEnd(8)}${seconds(busyMs(row, input.now)).padStart(7)}`;
+		const sub = `   ${row.live && state === "running" ? oneLine(row.live.lastLine) : agentTask(row)}`;
 		if (i === input.cursor) {
+			cursorLine = list.length;
 			list.push(style.select(fit(head, leftW)), style.select(fit(sub, leftW)));
 		} else {
 			list.push(paintState(state, head, style), style.muted(sub));
 		}
 	});
-	const listTop = Math.max(0, Math.min(input.cursor * 2 - Math.floor(listH / 2), list.length - listH));
+	const listH = Math.max(1, Math.min(list.length, Math.floor(bodyH * 0.6)));
+	const listTop = Math.max(0, Math.min(cursorLine - Math.floor(listH / 2), list.length - listH));
 	const left = [
 		style.bold(` Agents (${input.agents.length})`),
 		...list.slice(listTop, listTop + listH),
@@ -123,9 +131,8 @@ export function renderShow(input: ShowInput, style: ShowStyle, fit: Fit): ShowOu
 	const pageH = bodyH - 1;
 	const maxScroll = Math.max(0, lines.length - pageH);
 	const scroll = input.follow ? maxScroll : Math.max(0, Math.min(input.scroll, maxScroll));
-	const title = selected
-		? ` Transcript · ${selected.run.agent_id ?? selected.run.role}${input.follow ? " · follow" : ` · ${scroll + 1}/${lines.length}`}`
-		: " Transcript";
+	const name = selected ? (selected.role === "planner" ? `Planner · ${selected.runs.length} rounds` : (selected.run.agent_id ?? "Worker")) : "";
+	const title = selected ? ` Transcript · ${name}${input.follow ? " · follow" : ` · ${scroll + 1}/${lines.length}`}` : " Transcript";
 	const right = [style.bold(title)];
 	if (selected && lines.length === 0) {
 		right.push(style.muted(selected.run.agent_id ? " (no transcript yet)" : " (agent ran before ARTEX stored transcripts)"));

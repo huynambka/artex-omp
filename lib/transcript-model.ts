@@ -7,14 +7,17 @@ export type TranscriptItem =
 	| { kind: "tool"; id: string; name: string; input: unknown; summary: string }
 	| { kind: "result"; toolCallId: string; name: string; text: string; isError: boolean }
 	/** A message delivered into the running agent (ARTEX steering arrives this way, as omp IRC). */
-	| { kind: "incoming"; from: string; text: string };
+	| { kind: "incoming"; from: string; text: string }
+	/** Start of one planner round in the merged planner transcript; replaces that round's assignment item. */
+	| { kind: "round"; round: number; startedAt: number; endedAt: number | null; woken: string; assignment: string };
 
 export type ToolStatus = "running" | "completed" | "failed";
 
 export type Step =
 	| { kind: "thinking" | "message"; text: string }
 	| { kind: "tool"; id: string; name: string; input: unknown; output: string | null; status: ToolStatus }
-	| { kind: "incoming"; from: string; text: string };
+	| { kind: "incoming"; from: string; text: string }
+	| { kind: "round"; round: number; startedAt: number; endedAt: number | null; woken: string; assignment: string };
 
 function record(value: unknown): Record<string, unknown> | undefined {
 	return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
@@ -96,6 +99,8 @@ export function buildSteps(items: TranscriptItem[]): { assignment: string | null
 			assignment ??= item.text;
 		} else if (item.kind === "incoming") {
 			steps.push({ kind: "incoming", from: item.from, text: item.text });
+		} else if (item.kind === "round") {
+			steps.push(item);
 		} else if (item.kind === "thinking" || item.kind === "text") {
 			const kind = item.kind === "text" ? "message" : "thinking";
 			const last = steps.at(-1);
@@ -116,10 +121,34 @@ export function buildSteps(items: TranscriptItem[]): { assignment: string | null
 	return { assignment, steps };
 }
 
+export interface RoundSource {
+	startedAt: number;
+	endedAt: number | null;
+	items: TranscriptItem[];
+}
+
+/** One transcript for the planner, like ARTEX's single planner agent: each round's assignment becomes a round header. */
+export function mergeRounds(rounds: RoundSource[]): TranscriptItem[] {
+	const out: TranscriptItem[] = [];
+	rounds.forEach((r, i) => {
+		const first = r.items.findIndex(item => item.kind === "user");
+		const assignment = first >= 0 ? (r.items[first] as { text: string }).text : "";
+		// Full intent ids are noise in a header; the first 8 characters identify them.
+		const woken = (/Woken by: (.*?)\.?$/m.exec(assignment)?.[1] ?? "").replace(/\b([0-9a-f]{8})-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/g, "$1");
+		out.push({ kind: "round", round: i + 1, startedAt: r.startedAt, endedAt: r.endedAt, woken, assignment });
+		for (let j = 0; j < r.items.length; j++) if (j !== first) out.push(r.items[j] as TranscriptItem);
+	});
+	return out;
+}
+
 const MAX_TEXT = 20_000;
 
 /** Bound very large texts (whole-file reads, long logs) before sending them to a browser. */
 export function capItems(items: TranscriptItem[], max = MAX_TEXT): TranscriptItem[] {
 	const cut = (text: string) => (text.length > max ? `${text.slice(0, max)}\n… [${text.length - max} more characters]` : text);
-	return items.map(item => (item.kind === "tool" ? item : { ...item, text: cut(item.text) }));
+	return items.map(item => {
+		if (item.kind === "tool") return item;
+		if (item.kind === "round") return { ...item, assignment: cut(item.assignment) };
+		return { ...item, text: cut(item.text) };
+	});
 }

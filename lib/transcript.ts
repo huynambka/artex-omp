@@ -1,6 +1,8 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { parseTranscript, type TranscriptItem } from "./transcript-model";
+import { PLANNER_KEY } from "./agent-state";
+import type { Run } from "./store";
+import { mergeRounds, parseTranscript, type TranscriptItem } from "./transcript-model";
 
 export type { TranscriptItem } from "./transcript-model";
 
@@ -10,6 +12,16 @@ export function transcriptDir(cwd: string, goalId: string): string {
 
 export function transcriptFile(cwd: string, goalId: string, agentId: string): string {
 	return path.join(transcriptDir(cwd, goalId), `${agentId}.jsonl`);
+}
+
+/** A row's transcript: the merged rounds for the planner, the run's own file for a worker. */
+export function agentTranscript(cwd: string, goalId: string, key: string, runs: Run[], reader: TranscriptReader): TranscriptItem[] {
+	const read = (run: Run) => (run.agent_id ? reader.read(transcriptFile(cwd, goalId, run.agent_id)) : []);
+	if (key === PLANNER_KEY) {
+		return mergeRounds(runs.filter(r => r.role === "planner").map(r => ({ startedAt: r.started_at, endedAt: r.ended_at, items: read(r) })));
+	}
+	const run = runs.find(r => (r.agent_id ?? r.token) === key);
+	return run ? read(run) : [];
 }
 
 interface CacheEntry {
@@ -94,6 +106,15 @@ export function transcriptLines(items: TranscriptItem[], width: number, style: T
 			case "thinking":
 				rows.push(style.muted(`∴ thinking (${item.text.length} chars)`));
 				break;
+			case "round": {
+				const time = new Date(item.startedAt).toLocaleTimeString();
+				const took = item.endedAt === null ? "running" : `${Math.max(0, Math.round((item.endedAt - item.startedAt) / 1000))}s`;
+				const head = `── Round ${item.round} · ${time} · ${took} `;
+				rows.push(style.bold(head + "─".repeat(Math.max(0, w - head.length))));
+				if (item.woken) indent(wrap(`woken by: ${item.woken}`, w - 2), "  ", style.muted);
+				rows.push("");
+				break;
+			}
 			case "incoming":
 				rows.push(style.bold(`✉ message from ${item.from}`));
 				indent(wrap(item.text, w - 2), "  ", style.accent);

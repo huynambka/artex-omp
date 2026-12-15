@@ -28,7 +28,7 @@ function cap(text: string, max: number): string {
 export function traceSteps(items: TranscriptItem[]): TraceStep[] {
 	const out: TraceStep[] = [];
 	for (const step of buildSteps(items).steps) {
-		if (step.kind === "thinking") continue;
+		if (step.kind === "thinking" || step.kind === "round") continue;
 		const id = out.length + 1;
 		if (step.kind === "message") {
 			out.push({ id, summary: oneLine(`said: ${step.text}`, SUMMARY_MAX), detail: step.text });

@@ -725,6 +725,32 @@ button {
 	padding: 4px;
 }
 
+.agent-group {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+}
+
+.agent-group + .agent-group {
+	margin-top: 8px;
+	padding-top: 8px;
+	border-top: 1px solid var(--border);
+}
+
+.agent-group-title {
+	margin: 0;
+	padding: 0 4px;
+	font-size: 11px;
+	font-weight: 500;
+	text-transform: uppercase;
+	letter-spacing: 0.04em;
+	color: var(--muted-foreground);
+}
+
+.agent-mark.pulse {
+	animation: pulse 1.5s ease-in-out infinite;
+}
+
 .agent-list {
 	list-style: none;
 	margin: 0;
@@ -792,6 +818,47 @@ button {
 	padding-left: 22px;
 	font-size: 12px;
 	color: var(--info);
+}
+
+.timeline-intent {
+	margin: 0;
+	font-size: 14px;
+	line-height: 1.5;
+}
+
+.round {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	padding-top: 12px;
+	border-top: 1px solid var(--border);
+}
+
+.timeline-head + .round,
+.timeline-intent + .round {
+	border-top: 0;
+	padding-top: 0;
+}
+
+.round-line {
+	display: flex;
+	align-items: baseline;
+	gap: 4px 12px;
+	flex-wrap: wrap;
+	font-size: 12px;
+	color: var(--muted-foreground);
+	min-width: 0;
+}
+
+.round-title {
+	font-size: 13px;
+	font-weight: 600;
+	color: var(--foreground);
+}
+
+.round-woken {
+	min-width: 0;
+	flex: 1 1 200px;
 }
 
 .transcript-pane {

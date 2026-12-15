@@ -8,7 +8,8 @@ import { createDispatcher, createSteerer } from "../lib/dispatch";
 import { createEngine, type Engine } from "../lib/engine";
 import { ArtexError, type GraphStore, openStore } from "../lib/store";
 import { operatorMessage, registerGraphTools } from "../lib/tools";
-import { TranscriptReader, transcriptDir, transcriptFile } from "../lib/transcript";
+import { PLANNER_KEY } from "../lib/agent-state";
+import { agentTranscript, TranscriptReader, transcriptDir } from "../lib/transcript";
 import { showArtex } from "../lib/view";
 import { startWebServer, type WebServer } from "../lib/web";
 
@@ -48,11 +49,13 @@ function ensureWeb(state: MainState): WebServer | undefined {
 	state.web = startWebServer({
 		distDir: WEB_DIST,
 		payload: () => ({ snapshot: state.store.snapshot() ?? null, agents: state.engine.agents() }),
-		transcript: agentId => {
+		transcript: key => {
 			const goal = state.store.getGoal();
-			// Only agents of the current goal: the id never reaches the filesystem otherwise.
-			if (!goal || !state.store.listRuns().some(r => r.agent_id === agentId)) return undefined;
-			return reader.read(transcriptFile(state.ctx.cwd, goal.id, agentId));
+			if (!goal) return undefined;
+			// Only rows of the current goal: a key never reaches the filesystem otherwise.
+			const runs = state.store.listRuns();
+			if (key !== PLANNER_KEY && !runs.some(r => r.agent_id === key)) return undefined;
+			return agentTranscript(state.ctx.cwd, goal.id, key, runs, reader);
 		},
 		onError: err => state.ctx.ui.notify(`ARTEX: web error: ${err instanceof Error ? err.message : String(err)}`, "error"),
 	});

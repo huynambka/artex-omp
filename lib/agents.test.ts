@@ -9,7 +9,8 @@ describe("bundled prompts", () => {
 		expect(planner.tools).toEqual(["read", "grep", "glob", "find"]);
 		expect(planner.systemPrompt).toContain("artex_goal_resolve");
 		expect(worker.name).toBe("artex-worker");
-		expect(worker.tools).toContain("bash");
+		// No tools list: the worker gets omp's default toolset.
+		expect(worker.tools).toBeUndefined();
 		expect(worker.systemPrompt).toContain("artex_intent_finish");
 		expect(worker.source).toBe("bundled");
 	});

@@ -2,6 +2,7 @@ import { ArtexError, type GraphNode, type GraphStore, type Role } from "./store"
 
 export interface DispatchRequest {
 	role: Role;
+	goalId: string;
 	runToken: string;
 	assignment: string;
 	id: string;
@@ -198,13 +199,14 @@ class GoalEngine implements Engine {
 	}
 
 	async #runPlanner(generation: number, round: number, prompt: string, signal: AbortSignal): Promise<void> {
-		const run = this.#store.beginRun("planner", generation);
+		const id = this.#agentId("planner", generation);
+		const run = this.#store.beginRun("planner", generation, undefined, id);
 		const assignment = [
 			`run_token: ${run.token}`,
 			`Goal: ${prompt}`,
 			`Round ${round}. Read the graph, add up to ${LIMITS.maxIntentsPerRound} intents or resolve the goal.`,
 		].join("\n");
-		const result = await this.#run({ role: "planner", runToken: run.token, assignment, id: this.#agentId("planner", generation), signal });
+		const result = await this.#run({ role: "planner", goalId: run.goal_id, runToken: run.token, assignment, id, signal });
 		this.#store.endRun(run.token);
 		if (!result.ok && !result.aborted && this.#live(generation, signal)) {
 			throw new ArtexError(`planner lỗi: ${result.error ?? result.output.slice(0, 300)}`);
@@ -224,13 +226,15 @@ class GoalEngine implements Engine {
 
 	async #runWorker(generation: number, intent: GraphNode, prompt: string, signal: AbortSignal): Promise<void> {
 		this.#store.setIntentStatus(intent.id, "running");
-		const run = this.#store.beginRun("worker", generation, intent.id);
+		const id = this.#agentId("worker", generation);
+		const run = this.#store.beginRun("worker", generation, intent.id, id);
 		const assignment = [`run_token: ${run.token}`, `Intent ${intent.id}: ${intent.content}`, `Goal: ${prompt}`].join("\n");
 		const result = await this.#run({
 			role: "worker",
+			goalId: run.goal_id,
 			runToken: run.token,
 			assignment,
-			id: this.#agentId("worker", generation),
+			id,
 			intentId: intent.id,
 			signal,
 		});
@@ -252,6 +256,7 @@ class GoalEngine implements Engine {
 		this.#events.changed();
 		const promise = this.#dispatch({
 			role: req.role,
+			goalId: req.goalId,
 			runToken: req.runToken,
 			assignment: req.assignment,
 			id: req.id,

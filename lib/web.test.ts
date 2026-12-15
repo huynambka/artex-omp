@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { TranscriptItem } from "./transcript-model";
 import { startWebServer, type WebPayload, type WebServer } from "./web";
 
 const servers: WebServer[] = [];
@@ -11,13 +12,13 @@ afterEach(() => {
 	for (const d of dirs.splice(0)) fs.rmSync(d, { recursive: true, force: true });
 });
 
-function start(payload: () => WebPayload) {
+function start(payload: () => WebPayload, transcript?: (agentId: string) => TranscriptItem[] | undefined) {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "artex-web-"));
 	dirs.push(dir);
 	fs.mkdirSync(path.join(dir, "dist"));
 	fs.writeFileSync(path.join(dir, "dist", "index.html"), "<p>ok</p>");
 	fs.writeFileSync(path.join(dir, "secret.txt"), "nope");
-	const server = startWebServer({ distDir: path.join(dir, "dist"), payload });
+	const server = startWebServer({ distDir: path.join(dir, "dist"), payload, transcript });
 	servers.push(server);
 	const token = new URL(server.url).searchParams.get("token")!;
 	return { server, token, base: `http://127.0.0.1:${server.port}` };
@@ -58,6 +59,29 @@ describe("web server", () => {
 		const { base } = start(() => ({ snapshot: null, agents: [] }));
 		expect((await fetch(`${base}/..%2Fsecret.txt`)).status).toBe(404);
 		expect((await fetch(`${base}/missing.js`)).status).toBe(404);
+	});
+
+	test("transcript endpoint needs the token and a known agent, and bounds long output", async () => {
+		const known: Record<string, TranscriptItem[]> = {
+			A1: [
+				{ kind: "user", text: "do it" },
+				{ kind: "result", toolCallId: "c", name: "read", text: "z".repeat(30_000), isError: false },
+			],
+		};
+		const { base, token } = start(
+			() => ({ snapshot: null, agents: [] }),
+			id => known[id],
+		);
+		expect((await fetch(`${base}/api/transcript?agent=A1`)).status).toBe(403);
+		expect((await fetch(`${base}/api/transcript?token=${token}&agent=nope`)).status).toBe(404);
+		expect((await fetch(`${base}/api/transcript?token=${token}`)).status).toBe(404);
+		const res = await fetch(`${base}/api/transcript?token=${token}&agent=A1`);
+		expect(res.status).toBe(200);
+		const body = (await res.json()) as { agentId: string; items: TranscriptItem[] };
+		expect(body.agentId).toBe("A1");
+		expect(body.items[0]).toEqual({ kind: "user", text: "do it" });
+		const result = body.items[1];
+		expect(result?.kind === "result" && result.text.length).toBeLessThan(21_000);
 	});
 
 	test("events stream sends the current state and pushes changes", async () => {

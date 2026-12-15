@@ -43,6 +43,8 @@ export interface Run {
 	generation: number;
 	role: Role;
 	intent_id: string | null;
+	/** omp subagent id; its transcript is `<transcripts>/<goal>/<agent_id>.jsonl`. */
+	agent_id: string | null;
 	status: "active" | "ended";
 	started_at: number;
 	ended_at: number | null;
@@ -224,7 +226,7 @@ export class GraphStore {
 		};
 	}
 
-	beginRun(role: Role, generation: number, intentId?: string): Run {
+	beginRun(role: Role, generation: number, intentId?: string, agentId?: string): Run {
 		const goal = this.#requireGoal();
 		const run: Run = {
 			token: crypto.randomUUID(),
@@ -232,14 +234,22 @@ export class GraphStore {
 			generation,
 			role,
 			intent_id: intentId ?? null,
+			agent_id: agentId ?? null,
 			status: "active",
 			started_at: Date.now(),
 			ended_at: null,
 		};
 		this.#db
-			.query("INSERT INTO runs(token,goal_id,generation,role,intent_id,status,started_at,ended_at) VALUES (?,?,?,?,?,?,?,NULL)")
-			.run(run.token, run.goal_id, run.generation, run.role, run.intent_id, run.status, run.started_at);
+			.query(
+				"INSERT INTO runs(token,goal_id,generation,role,intent_id,agent_id,status,started_at,ended_at) VALUES (?,?,?,?,?,?,?,?,NULL)",
+			)
+			.run(run.token, run.goal_id, run.generation, run.role, run.intent_id, run.agent_id, run.status, run.started_at);
 		return run;
+	}
+
+	/** Runs of the current goal, oldest first. */
+	listRuns(): Run[] {
+		return this.#db.query("SELECT * FROM runs ORDER BY started_at, rowid").all() as Run[];
 	}
 
 	endRun(token: string): void {
@@ -283,5 +293,8 @@ export function openStore(dbPath: string): GraphStore {
 	const db = new Database(dbPath, { create: true });
 	db.exec("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;");
 	db.exec(SCHEMA);
+	// Databases created before transcripts were recorded lack runs.agent_id.
+	const runColumns = db.query("PRAGMA table_info(runs)").all() as Array<{ name: string }>;
+	if (!runColumns.some(c => c.name === "agent_id")) db.exec("ALTER TABLE runs ADD COLUMN agent_id TEXT");
 	return new GraphStore(db);
 }

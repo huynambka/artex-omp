@@ -11,7 +11,9 @@
     "geist": "^1.10.0",
     "lucide-react": "^1.91.0",
     "react": "19.3.1",
-    "react-dom": "19.3.1"
+    "react-dom": "19.3.1",
+    "react-markdown": "9.0.3",
+    "remark-gfm": "^4.0.1"
   },
   "devDependencies": {
     "@types/bun": "^1.4.5",

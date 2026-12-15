@@ -17,8 +17,8 @@ Restart omp after installing.
 | Command | Effect |
 |---|---|
 | `/artex <prompt>` | Create a goal and run it (one goal at a time) |
-| `/artex web` | Print the URL of the live graph page (started on first `/artex` use, random localhost port, token in the URL) |
-| `/artex show` | Graph as a tree inside the TUI |
+| `/artex web` | Print the URL of the live web view (started on first `/artex` use, random localhost port, token in the URL): exploration graph, and an Agents page with each subagent's transcript |
+| `/artex show` | Fullscreen TUI: ARTEX subagents top-left (state, duration, task), the selected agent's live transcript on the right |
 | `/artex hint <text>` | Add a user hint; the planner takes it into account next round |
 | `/artex stop` / `/artex resume` | Stop all agents (graph kept) / continue |
 | `/artex drop` | Stop and delete the goal and its graph |

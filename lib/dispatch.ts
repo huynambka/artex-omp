@@ -1,6 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { bundledAgent, pickAgent } from "./agents";
 import type { DispatchRequest, DispatchResult, Dispatcher } from "./engine";
+import { transcriptDir } from "./transcript";
 
 interface SubprocessProgress {
 	status?: string;
@@ -49,6 +50,8 @@ export function createDispatcher(pi: ExtensionAPI, getCtx: () => ExtensionContex
 				id: req.id,
 				taskDepth: 0,
 				signal: req.signal,
+				// runSubprocess writes the child session to <artifactsDir>/<id>.jsonl; /artex show reads it back.
+				artifactsDir: transcriptDir(ctx.cwd, req.goalId),
 				modelRegistry: ctx.modelRegistry,
 				settings: host.settings,
 				parentActiveModelPattern: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,

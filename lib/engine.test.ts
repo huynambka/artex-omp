@@ -69,7 +69,7 @@ const roundOf = (req: DispatchRequest) => Number(/Round (\d+)/.exec(req.assignme
 
 describe("engine", () => {
 	test("plans, executes intents and resolves the goal", async () => {
-		const { store, engine, notes, until } = setup(async (req, s) => {
+		const { store, engine, notes, until, calls } = setup(async (req, s) => {
 			if (planner(req)) {
 				if (roundOf(req) === 1) {
 					submit(s, "artex-planner", { run_token: req.runToken, kind: "intent", content: "a" });
@@ -87,6 +87,10 @@ describe("engine", () => {
 		expect(store.getGoal()?.status).toBe("achieved");
 		expect(store.listNodes({ kind: "fact" })).toHaveLength(2);
 		expect(store.listNodes({ kind: "intent", status: "done" })).toHaveLength(2);
+		// Each run records the subagent id it dispatched, so /artex show can find its transcript.
+		const goalId = store.getGoal()!.id;
+		expect(calls.every(c => c.goalId === goalId)).toBe(true);
+		expect(store.listRuns().map(r => r.agent_id)).toEqual(calls.map(c => c.id));
 		expect(notes.some(n => n.includes("goal achieved"))).toBe(true);
 	});
 

@@ -11,12 +11,14 @@ import {
 	ReactFlowProvider,
 	useReactFlow,
 } from "@xyflow/react";
-import { Compass, FlaskConical, Layers, Lightbulb, type LucideIcon, Target } from "lucide-react";
+import { Bot, Compass, FlaskConical, Layers, Lightbulb, type LucideIcon, Target } from "lucide-react";
 import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import type { AgentView } from "../../lib/engine";
 import type { GraphNode, Snapshot } from "../../lib/store";
 import type { WebPayload } from "../../lib/web";
+import { AgentsPage } from "./AgentsPage";
 import { type FlowNode, REL_LABEL, statusTone, toFlow, treeOrder } from "./graph";
+import { agentsPath, graphPath, parseRoute, type Route } from "./paths";
 
 type Load = { state: "loading" } | { state: "error"; message: string } | { state: "ready"; payload: WebPayload };
 type Connection = "live" | "reconnecting";
@@ -269,6 +271,13 @@ function SelectedCard({ snapshot, node }: { snapshot: Snapshot; node?: GraphNode
 					<dd>{new Date(node.created_at).toLocaleTimeString()}</dd>
 				</dl>
 				<p className="prose">{node.content}</p>
+				{snapshot.runs
+					.filter(r => r.intent_id === node.id && r.agent_id)
+					.map(r => (
+						<a key={r.token} className="btn btn-link" href={agentsPath(r.agent_id)}>
+							Open transcript · <span className="mono">{r.agent_id}</span>
+						</a>
+					))}
 				{links.length > 0 && (
 					<ul className="list" aria-label="Links">
 						{links.map(l => (
@@ -304,9 +313,9 @@ function AgentsCard({ agents }: { agents: AgentView[] }) {
 							<li key={a.id}>
 								<span className="row">
 									<span className="badge badge-info">{a.role}</span>
-									<span className="mono truncate" title={a.id}>
+									<a className="mono truncate link" title={a.id} href={agentsPath(a.id)}>
 										{a.id}
-									</span>
+									</a>
 									<span className="muted" style={{ marginLeft: "auto", fontVariantNumeric: "tabular-nums" }}>
 										{Math.max(0, Math.round((now - a.startedAt) / 1000))}s
 									</span>
@@ -374,8 +383,19 @@ function useDarkMode(): [boolean, () => void] {
 	return [dark, useCallback(() => setDark(d => !d), [])];
 }
 
+function useRoute(): Route {
+	const [route, setRoute] = useState(() => parseRoute(location.hash));
+	useEffect(() => {
+		const onHash = () => setRoute(parseRoute(location.hash));
+		addEventListener("hashchange", onHash);
+		return () => removeEventListener("hashchange", onHash);
+	}, []);
+	return route;
+}
+
 function Page() {
 	const { load, connection, retry } = useArtexState();
+	const route = useRoute();
 	const [selectedId, setSelectedId] = useState<string>();
 	const [dark, toggleDark] = useDarkMode();
 	const flow = useReactFlow();
@@ -411,6 +431,8 @@ function Page() {
 				</p>
 			</div>
 		);
+	else if (route.page === "agents")
+		body = <AgentsPage token={token} payload={load.payload} selected={route.agent} onSelect={id => (location.hash = agentsPath(id))} />;
 	else
 		body = (
 			<div className="body">
@@ -432,9 +454,12 @@ function Page() {
 				<div className="brand" aria-hidden="true">
 					A
 				</div>
-				<button type="button" className="icon-button" aria-current="page" aria-label="Exploration graph" title="Exploration graph">
+				<a className="icon-button" href={graphPath()} aria-current={route.page === "graph" ? "page" : undefined} aria-label="Exploration graph" title="Exploration graph">
 					<GraphIcon />
-				</button>
+				</a>
+				<a className="icon-button" href={agentsPath()} aria-current={route.page === "agents" ? "page" : undefined} aria-label="Agents" title="Agents">
+					<Bot size={16} />
+				</a>
 				<div className="rail-spacer" />
 				<button type="button" className="icon-button" aria-label="Toggle theme" title="Toggle theme" onClick={toggleDark}>
 					<ThemeIcon dark={dark} />
@@ -445,7 +470,15 @@ function Page() {
 					<nav className="breadcrumb" aria-label="Breadcrumb">
 						<span className="muted">ARTEX</span>
 						<span className="sep">/</span>
-						<span className="truncate">Exploration graph</span>
+						<span className="truncate">{route.page === "agents" ? "Agents" : "Exploration graph"}</span>
+						{route.page === "agents" && route.agent && (
+							<>
+								<span className="sep">/</span>
+								<span className="mono truncate" title={route.agent}>
+									{route.agent}
+								</span>
+							</>
+						)}
 						{snapshot && <Badge status={snapshot.goal.status} />}
 					</nav>
 					<div className="topbar-actions">
@@ -455,7 +488,7 @@ function Page() {
 								{connection === "live" ? "Live" : "Reconnecting"}
 							</span>
 						)}
-						{snapshot && (
+						{snapshot && route.page === "graph" && (
 							<button type="button" className="btn fit-btn" onClick={() => void flow.fitView(FIT)}>
 								Fit view
 							</button>

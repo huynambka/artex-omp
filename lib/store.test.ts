@@ -77,6 +77,25 @@ describe("GraphStore", () => {
 		raw.close();
 	});
 
+	test("runs record their agent id; old databases get the column on open", () => {
+		const file = tmpDb();
+		fs.mkdirSync(path.dirname(file), { recursive: true });
+		const old = new Database(file);
+		old.exec(
+			"CREATE TABLE runs(token TEXT PRIMARY KEY, goal_id TEXT NOT NULL, generation INTEGER NOT NULL, role TEXT NOT NULL, intent_id TEXT, status TEXT NOT NULL, started_at INTEGER NOT NULL, ended_at INTEGER)",
+		);
+		old.close();
+		const s = openStore(file);
+		s.createGoal("g");
+		s.beginRun("planner", 0, undefined, "ArtexPlannerG0N1");
+		s.beginRun("worker", 0, undefined, "ArtexWorkerG0N2");
+		expect(s.listRuns().map(r => [r.role, r.agent_id])).toEqual([
+			["planner", "ArtexPlannerG0N1"],
+			["worker", "ArtexWorkerG0N2"],
+		]);
+		s.close();
+	});
+
 	test("activeRun invalid after bumpGeneration", () => {
 		const s = openStore(tmpDb());
 		s.createGoal("g");

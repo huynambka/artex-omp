@@ -5,6 +5,7 @@ import { createDispatcher } from "../lib/dispatch";
 import { createEngine, type Engine } from "../lib/engine";
 import { ArtexError, type GraphStore, openStore } from "../lib/store";
 import { registerGraphTools } from "../lib/tools";
+import { TranscriptReader, transcriptDir, transcriptFile } from "../lib/transcript";
 import { showArtex } from "../lib/view";
 import { startWebServer, type WebServer } from "../lib/web";
 
@@ -39,9 +40,16 @@ function ensureWeb(state: MainState): WebServer | undefined {
 		state.ctx.ui.notify(`ARTEX: chưa build giao diện web (${WEB_DIST}). Chạy: BUN_BE_BUN=1 omp run build:web trong thư mục gói.`, "warning");
 		return undefined;
 	}
+	const reader = new TranscriptReader();
 	state.web = startWebServer({
 		distDir: WEB_DIST,
 		payload: () => ({ snapshot: state.store.snapshot() ?? null, agents: state.engine.agents() }),
+		transcript: agentId => {
+			const goal = state.store.getGoal();
+			// Only agents of the current goal: the id never reaches the filesystem otherwise.
+			if (!goal || !state.store.listRuns().some(r => r.agent_id === agentId)) return undefined;
+			return reader.read(transcriptFile(state.ctx.cwd, goal.id, agentId));
+		},
 		onError: err => state.ctx.ui.notify(`ARTEX: web lỗi: ${err instanceof Error ? err.message : String(err)}`, "error"),
 	});
 	state.ctx.ui.notify(`ARTEX graph: ${state.web.url}`, "info");
@@ -120,7 +128,9 @@ export default function (pi: ExtensionAPI) {
 					main.engine.resume();
 					ctx.ui.notify("ARTEX: tiếp tục goal.", "info");
 				} else if (rest.length === 0 && head === "drop") {
+					const goalId = main.store.getGoal()?.id;
 					await main.engine.drop();
+					if (goalId) fs.rmSync(transcriptDir(ctx.cwd, goalId), { recursive: true, force: true });
 					ctx.ui.notify("ARTEX: đã xóa goal và graph.", "info");
 				} else if (head === "hint") {
 					if (!tail) throw new ArtexError(USAGE);

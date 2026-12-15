@@ -2,10 +2,16 @@ import * as crypto from "node:crypto";
 import * as path from "node:path";
 import type { AgentView } from "./engine";
 import type { Snapshot } from "./store";
+import { capItems, type TranscriptItem } from "./transcript-model";
 
 export interface WebPayload {
 	snapshot: Snapshot | null;
 	agents: AgentView[];
+}
+
+export interface TranscriptPayload {
+	agentId: string;
+	items: TranscriptItem[];
 }
 
 export interface WebServer {
@@ -21,7 +27,13 @@ const DEBOUNCE_MS = 150;
 const HEARTBEAT_MS = 15_000;
 const encoder = new TextEncoder();
 
-export function startWebServer(opts: { distDir: string; payload: () => WebPayload; onError?: (err: unknown) => void }): WebServer {
+export function startWebServer(opts: {
+	distDir: string;
+	payload: () => WebPayload;
+	/** Transcript of a subagent of the current goal; undefined for an agent the goal does not know. */
+	transcript?: (agentId: string) => TranscriptItem[] | undefined;
+	onError?: (err: unknown) => void;
+}): WebServer {
 	const token = crypto.randomBytes(18).toString("base64url");
 	const distDir = path.resolve(opts.distDir);
 	const clients = new Set<ReadableStreamDefaultController<Uint8Array>>();
@@ -60,6 +72,12 @@ export function startWebServer(opts: { distDir: string; payload: () => WebPayloa
 				if (url.pathname.startsWith("/api/")) {
 					if (url.searchParams.get("token") !== token) return new Response("Forbidden", { status: 403 });
 					if (url.pathname === "/api/state") return Response.json(opts.payload());
+					if (url.pathname === "/api/transcript") {
+						const agentId = url.searchParams.get("agent") ?? "";
+						const items = agentId ? opts.transcript?.(agentId) : undefined;
+						if (!items) return new Response("Unknown agent", { status: 404 });
+						return Response.json({ agentId, items: capItems(items) } satisfies TranscriptPayload);
+					}
 					if (url.pathname === "/api/events") {
 						let self: ReadableStreamDefaultController<Uint8Array> | undefined;
 						const stream = new ReadableStream<Uint8Array>({

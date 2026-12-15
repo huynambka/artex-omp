@@ -10,6 +10,7 @@ import {
 	type Role,
 	type Run,
 } from "./store";
+import { downstream } from "./coldgraph";
 import { TranscriptReader, transcriptFile } from "./transcript";
 import { lastMessage, matches, renderTrace, type TraceQuery, traceSteps } from "./worker-trace";
 
@@ -30,8 +31,8 @@ function clip(text: string, max: number): string {
 	return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
 }
 
-function nodeLine(n: GraphNode): string {
-	return `${n.kind}${n.status ? ` [${n.status}]` : ""} ${n.id}: ${clip(n.content, 500)}`;
+function nodeLine(n: GraphNode, max = 500): string {
+	return `${n.kind}${n.status ? ` [${n.status}]` : ""} ${n.id}: ${clip(n.content, max)}`;
 }
 
 function latestDigest(store: GraphStore): GraphNode | undefined {
@@ -48,6 +49,15 @@ function requireRun(store: GraphStore, agentName: string | undefined, token: str
 	return run;
 }
 
+/** Cold blocks shown in full in the overview; older ones are listed by id only. */
+const OVERVIEW_BLOCKS = 20;
+
+function foldedMap(store: GraphStore): Map<string, string> {
+	const out = new Map<string, string>();
+	for (const b of store.coldBlocks()) for (const m of b.members) out.set(m, b.id);
+	return out;
+}
+
 export function overview(store: GraphStore): string {
 	const snap = store.snapshot();
 	if (!snap) return "ARTEX: no active goal.";
@@ -56,28 +66,122 @@ export function overview(store: GraphStore): string {
 		const key = n.status ? `${n.kind}:${n.status}` : n.kind;
 		counts.set(key, (counts.get(key) ?? 0) + 1);
 	}
+	const folded = foldedMap(store);
+	const blocks = store.coldBlocks();
+	const shownBlocks = blocks.slice(-OVERVIEW_BLOCKS);
+	const olderBlocks = blocks.slice(0, -OVERVIEW_BLOCKS);
 	const lines = [
 		`Goal [${snap.goal.status}]: ${snap.goal.prompt}`,
 		...(snap.goal.summary ? [`Summary: ${snap.goal.summary}`] : []),
 		`Counts: ${[...counts].map(([k, v]) => `${k}=${v}`).join(", ")}`,
 		"",
-		"Intents:",
-		...snap.nodes.filter(n => n.kind === "intent").map(n => `- [${n.status}] ${n.id}: ${clip(n.content, 300)}`),
+		`Intents${folded.size ? " (settled work no live intent depends on is folded into cold blocks below)" : ""}:`,
+		...snap.nodes.filter(n => n.kind === "intent" && !folded.has(n.id)).map(n => `- [${n.status}] ${n.id}: ${clip(n.content, 300)}`),
+		...(blocks.length
+			? [
+					"",
+					"Cold blocks (artex_graph_expand lists a block's members; artex_node_detail shows one in full):",
+					...shownBlocks.map(b => `- ${b.id}: ${b.summary}`),
+					...(olderBlocks.length ? [`- ${olderBlocks.length} older blocks: ${olderBlocks.map(b => b.id).join(", ")}`] : []),
+				]
+			: []),
 		"",
 		"User hints (follow these):",
 		...snap.nodes.filter(n => n.kind === "hint").map(n => `- ${clip(n.content, 500)}`),
 		"",
 		`Latest digest: ${latestDigest(store)?.content ?? "(none)"}`,
+		"",
+		"Text above is shortened; artex_node_detail(id) gives a node's full content and lineage.",
 	];
 	return lines.join("\n");
 }
 
-export function query(store: GraphStore, params: { kind?: NodeKind; status?: IntentStatus; limit?: number }): string {
-	if (!store.getGoal()) return "ARTEX: no active goal.";
-	const limit = Math.min(Math.max(params.limit ?? 50, 1), 200);
-	const nodes = store.listNodes({ kind: params.kind, status: params.status }).reverse().slice(0, limit);
-	return nodes.length ? nodes.map(nodeLine).join("\n") : "(no nodes)";
+export interface QueryParams {
+	kind?: NodeKind;
+	status?: IntentStatus;
+	/** Case-insensitive substring of the content. */
+	q?: string;
+	/** Page cursor: only nodes older than this node id. */
+	before?: string;
+	limit?: number;
 }
+
+/** ARTEX list_facts generalized: newest first, filterable, paged with `before`. */
+export function query(store: GraphStore, params: QueryParams): string {
+	if (!store.getGoal()) return "ARTEX: no active goal.";
+	const limit = Math.min(Math.max(params.limit ?? 20, 1), 200);
+	const needle = params.q?.trim().toLowerCase();
+	let nodes = store.listNodes({ kind: params.kind, status: params.status }).reverse();
+	if (needle) nodes = nodes.filter(n => n.content.toLowerCase().includes(needle));
+	const total = nodes.length;
+	if (params.before) {
+		const at = nodes.findIndex(n => n.id === params.before);
+		if (at < 0) throw new ArtexError(`before: ${params.before} is not in this result set`);
+		nodes = nodes.slice(at + 1);
+	}
+	const page = nodes.slice(0, limit);
+	const hasMore = nodes.length > page.length;
+	const folded = foldedMap(store);
+	const head = `total=${total} shown=${page.length} has_more=${hasMore}${hasMore ? ` next: before=${page.at(-1)?.id}` : ""}`;
+	const rows = page.map(n => `${nodeLine(n, 300)}${folded.has(n.id) ? ` (cold block ${folded.get(n.id)})` : ""}`);
+	return [head, ...(rows.length ? rows : ["(no nodes)"])].join("\n");
+}
+
+const RELATION: Record<string, [up: string, down: string]> = {
+	spawns: ["spawned by", "spawns"],
+	yields: ["yielded by", "yields"],
+	derived_from: ["derived from", "led to"],
+	informs: ["informed by", "informs"],
+	summarizes: ["summarized by", "summarizes"],
+};
+
+/** ARTEX node_detail + get_intent_context: one node in full, with what it came from and what came of it. */
+export function nodeDetail(store: GraphStore, id: string): string {
+	const node = store.getNode(id);
+	if (!node || node.goal_id !== store.getGoal()?.id) throw new ArtexError(`no node ${id} in the current goal`);
+	const line = (n: GraphNode | undefined, fallback: string) => (n ? `${n.kind}${n.status ? ` [${n.status}]` : ""} ${n.id}: ${clip(n.content, 200)}` : fallback);
+	const up: string[] = [];
+	const down: string[] = [];
+	for (const e of store.edgesOf(id)) {
+		const d = downstream(e) ?? { from: e.from_id, to: e.to_id };
+		const [upLabel, downLabel] = RELATION[e.kind] ?? [e.kind, e.kind];
+		if (d.to === id) up.push(`- ${upLabel}: ${line(store.getNode(d.from), d.from)}`);
+		else down.push(`- ${downLabel}: ${line(store.getNode(d.to), d.to)}`);
+	}
+	const block = store.coldBlocks().find(b => b.members.includes(id));
+	const lines = [
+		`${node.kind} ${node.id}${node.status ? ` [${node.status}]` : ""} · by ${node.author} · ${new Date(node.created_at).toISOString()}`,
+		...(block ? [`In cold block ${block.id}.`] : []),
+		"",
+		node.content,
+		"",
+		"Upstream:",
+		...(up.length ? up : ["- (none)"]),
+		"Downstream:",
+		...(down.length ? down : ["- (none)"]),
+	];
+	if (node.kind === "intent") {
+		const runs = store.runsForIntent(id).filter(r => r.role === "worker");
+		const last = runs.at(-1);
+		lines.push("", `Worker runs: ${runs.length}${last ? ` (latest ${last.agent_id ?? "?"}, ${last.status}); artex_worker_output / artex_worker_trace for its work` : ""}`);
+	}
+	return lines.join("\n");
+}
+
+/** ARTEX expand_digest: the members folded into a cold block. */
+export function expandBlock(store: GraphStore, blockId: string): string {
+	const block = store.coldBlocks().find(b => b.id === blockId);
+	if (!block) throw new ArtexError(`no cold block ${blockId}`);
+	const members = block.members.map(id => store.getNode(id)).filter((n): n is GraphNode => n !== undefined);
+	return [`cold block ${block.id}: ${block.summary}`, ...members.map(n => `- ${nodeLine(n, 200)}`)].join("\n");
+}
+
+/** Fingerprint for duplicate detection: case, spacing and trailing punctuation do not make a new direction. */
+export function normalizeDirection(text: string): string {
+	return text.normalize("NFC").toLowerCase().replace(/\s+/g, " ").replace(/[\s.,;:!?]+$/, "").trim();
+}
+
+const IN_FLIGHT: ReadonlySet<string> = new Set(["pending", "running", "interrupted"]);
 
 export function digest(store: GraphStore): string {
 	if (!store.getGoal()) return "ARTEX: no active goal.";
@@ -103,6 +207,12 @@ export function submit(
 	if (!content || content.length > MAX_CONTENT) throw new ArtexError(`content must be 1..${MAX_CONTENT} characters`);
 	const goalNode = store.goalNode();
 	if (!goalNode) throw new ArtexError("no goal.");
+	if (kind === "intent") {
+		// ARTEX refuses a direction that duplicates an in-flight intent (dedup that is prompt-only fails).
+		const fingerprint = normalizeDirection(content);
+		const twin = store.listNodes({ kind: "intent" }).find(n => n.status && IN_FLIGHT.has(n.status) && normalizeDirection(n.content) === fingerprint);
+		if (twin) throw new ArtexError(`duplicate of in-flight intent ${twin.id} [${twin.status}]; it is already queued or running, do not add it again`);
+	}
 	const edges: NewEdge[] = [];
 	if (kind === "intent") edges.push({ from: goalNode.id, to: "$self", kind: "spawns" });
 	if (kind === "digest") edges.push({ from: "$self", to: goalNode.id, kind: "summarizes" });
@@ -129,13 +239,31 @@ export function finishIntent(
 	return `ok: intent ${run.intent_id} ${params.status}`;
 }
 
+/**
+ * ARTEX prove_goal: "achieved" must cite facts as evidence. Engine notes ([failed]/[stopped]) and facts the
+ * worker marked `Confidence: inferred` cannot be the only evidence.
+ */
 export function resolveGoal(
 	store: GraphStore,
 	agentName: string | undefined,
-	params: { run_token: string; status: "achieved" | "blocked"; summary: string },
+	params: { run_token: string; status: "achieved" | "blocked"; summary: string; evidence_ids?: string[] },
 ): string {
-	requireRun(store, agentName, params.run_token, "planner");
-	store.setGoalStatus(params.status, params.summary.trim());
+	const run = requireRun(store, agentName, params.run_token, "planner");
+	const ids = [...new Set(params.evidence_ids ?? [])];
+	const evidence = ids.map(id => {
+		const node = store.getNode(id);
+		if (!node || node.goal_id !== run.goal_id || node.kind !== "fact") throw new ArtexError(`evidence ${id} is not a fact of this goal`);
+		return node;
+	});
+	if (params.status === "achieved") {
+		if (evidence.length === 0) throw new ArtexError("achieved needs evidence_ids: the facts that prove the goal");
+		const solid = evidence.filter(f => f.author === "worker" && !/confidence:\s*inferred/i.test(f.content));
+		if (solid.length === 0) {
+			throw new ArtexError("evidence must include at least one observed worker fact (not an engine note or an inferred fact)");
+		}
+	}
+	const summary = params.summary.trim() + (ids.length ? `\nEvidence: ${ids.join(", ")}` : "");
+	store.setGoalStatus(params.status, summary);
 	return `ok: goal ${params.status}`;
 }
 
@@ -252,10 +380,13 @@ export function registerGraphTools(pi: ExtensionAPI, getStore: (cwd: string) => 
 	pi.registerTool({
 		name: "artex_graph_query",
 		label: "ARTEX query",
-		description: "List ARTEX graph nodes, newest first, optionally filtered by kind and status.",
+		description:
+			"List ARTEX graph nodes newest first (default 20), filtered by kind, status and q (substring of the content). Paged: pass the reported `before` id for the next page. Content is shortened; artex_node_detail(id) gives it in full.",
 		parameters: z.object({
 			kind: z.enum(NODE_KINDS).optional(),
 			status: z.enum(INTENT_STATUSES).optional(),
+			q: z.string().optional(),
+			before: z.string().optional(),
 			limit: z.number().int().min(1).max(200).optional(),
 		}),
 		loadMode: "essential",
@@ -314,16 +445,43 @@ export function registerGraphTools(pi: ExtensionAPI, getStore: (cwd: string) => 
 	pi.registerTool({
 		name: "artex_goal_resolve",
 		label: "ARTEX resolve goal",
-		description: "Planner only: close the goal as achieved (facts prove it) or blocked (no viable direction).",
+		description:
+			"Planner only: close the goal as achieved or blocked. achieved requires evidence_ids: the ids of the facts that prove the goal (at least one observed worker fact). blocked explains why no viable direction remains.",
 		parameters: z.object({
 			run_token: z.string(),
 			status: z.enum(["achieved", "blocked"] as const),
 			summary: z.string().min(1).max(MAX_CONTENT),
+			evidence_ids: z.array(z.string()).optional(),
 		}),
 		loadMode: "essential",
 		approval: "write",
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			return text(resolveGoal(getStore(ctx.cwd), ctx.agent?.name, params));
+		},
+	});
+
+	pi.registerTool({
+		name: "artex_node_detail",
+		label: "ARTEX node detail",
+		description:
+			"One ARTEX graph node in full (overview and query shorten content), with its lineage: what it was derived from, spawned or yielded by (upstream) and what came of it (downstream). For an intent, also its worker runs.",
+		parameters: z.object({ id: z.string() }),
+		loadMode: "essential",
+		approval: "read",
+		async execute(_id, params, _signal, _onUpdate, ctx) {
+			return text(nodeDetail(getStore(ctx.cwd), params.id));
+		},
+	});
+
+	pi.registerTool({
+		name: "artex_graph_expand",
+		label: "ARTEX expand cold block",
+		description: "List the members of a cold block from the overview (settled intents and facts folded away). Use artex_node_detail for one member in full.",
+		parameters: z.object({ block_id: z.string() }),
+		loadMode: "essential",
+		approval: "read",
+		async execute(_id, params, _signal, _onUpdate, ctx) {
+			return text(expandBlock(getStore(ctx.cwd), params.block_id));
 		},
 	});
 

@@ -48,6 +48,11 @@ Like ARTEX, the engine is event-driven and the planner works alongside the worke
 - The planner runs when the goal starts or resumes, when workers finish (bursts within 800 ms become one round), when you add a hint, and on a heartbeat when nothing else woke it for the configured time. It never runs twice at once.
 - Pending intents go to free worker slots as soon as they exist, also while the planner is still planning.
 - When the planner resolves the goal, running workers are stopped. When a round ends with nothing pending, nothing running and no verdict, the goal is blocked. After 60 planner rounds the goal stops (`/artex resume` continues).
+- `achieved` must cite `evidence_ids`: facts of the goal, at least one an observed worker fact (not an engine note or a `Confidence: inferred` fact), as ARTEX's `prove_goal` requires evidence.
+- An intent with the same wording (ignoring case, spacing and trailing punctuation) as a pending or running one is refused, as ARTEX's `add_intent` does. Unlike ARTEX, numbers count: "chapter 1" and "chapter 2" are different intents.
+- Cold blocks: before each planner round, settled intents and facts that no live intent depends on, and that have stayed so for 6 rounds, are folded into blocks of 2-32 (ARTEX's cold digests). The overview shows one summary line per block instead of their members; a member returns when a new intent derives from it. ARTEX writes block summaries with a model call; here they are built from the members (counts by status and the first intents), so folding costs no tokens.
+
+Graph reading tools: `artex_graph_overview`, `artex_graph_query` (newest first, 20 per page, filter by kind/status/`q`, next page with `before`), `artex_node_detail` (one node in full with its lineage, as ARTEX's `node_detail`/`get_intent_context`), `artex_graph_expand` (a cold block's members, as `expand_digest`).
 
 Tools for following and steering workers (the main session, the planner and workers can all read; only the planner and the main session can kill or steer):
 

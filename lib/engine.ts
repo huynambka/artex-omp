@@ -1,3 +1,4 @@
+import { maintainCold } from "./coldgraph";
 import { ArtexError, type Command, type GraphNode, type GraphStore, type Role } from "./store";
 
 export interface DispatchRequest {
@@ -303,6 +304,8 @@ class GoalEngine implements Engine {
 		}
 		const goal = this.#store.getGoal();
 		if (!goal) return;
+		// Fold settled work no live intent depends on before the planner reads the overview (ARTEX cold digests).
+		maintainCold(this.#store, this.#store.plannerRounds() + 1);
 		const id = this.#agentId("planner", launch.generation);
 		const run = this.#store.beginRun("planner", launch.generation, undefined, id);
 		const running = this.#store.listNodes({ kind: "intent", status: "running" });

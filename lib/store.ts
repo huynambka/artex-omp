@@ -68,6 +68,14 @@ export interface Command {
 	done_at: number | null;
 }
 
+/** Settled work folded out of the planner's overview (ARTEX cold digests). */
+export interface ColdBlock {
+	id: string;
+	summary: string;
+	created_at: number;
+	members: string[];
+}
+
 export interface Snapshot {
 	goal: Goal;
 	nodes: GraphNode[];
@@ -113,6 +121,11 @@ CREATE TABLE IF NOT EXISTS runs(token TEXT PRIMARY KEY, goal_id TEXT NOT NULL RE
 CREATE TABLE IF NOT EXISTS commands(id INTEGER PRIMARY KEY AUTOINCREMENT, goal_id TEXT NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
   kind TEXT NOT NULL CHECK(kind IN ('kill','steer')), intent_id TEXT NOT NULL, body TEXT NOT NULL, author TEXT NOT NULL,
   created_at INTEGER NOT NULL, result TEXT, done_at INTEGER);
+CREATE TABLE IF NOT EXISTS cold_since(node_id TEXT PRIMARY KEY REFERENCES nodes(id) ON DELETE CASCADE, round INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS cold_blocks(id TEXT PRIMARY KEY, goal_id TEXT NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
+  summary TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS cold_members(block_id TEXT NOT NULL REFERENCES cold_blocks(id) ON DELETE CASCADE,
+  node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE, PRIMARY KEY(block_id, node_id));
 `;
 
 export class GraphStore {
@@ -278,6 +291,59 @@ export class GraphStore {
 		this.#db
 			.query("UPDATE runs SET status = 'ended', ended_at = ?, output = COALESCE(?, output) WHERE token = ? AND status = 'active'")
 			.run(Date.now(), output ?? null, token);
+	}
+
+	/** Every edge touching a node, either direction. */
+	edgesOf(nodeId: string): GraphEdge[] {
+		return this.#db.query("SELECT * FROM edges WHERE from_id = ? OR to_id = ?").all(nodeId, nodeId) as GraphEdge[];
+	}
+
+	/** Planner rounds run so far for the current goal (all launches). */
+	plannerRounds(): number {
+		return (this.#db.query("SELECT COUNT(*) AS n FROM runs WHERE role = 'planner'").get() as { n: number }).n;
+	}
+
+	coldSince(): Map<string, number> {
+		const rows = this.#db.query("SELECT node_id, round FROM cold_since").all() as Array<{ node_id: string; round: number }>;
+		return new Map(rows.map(r => [r.node_id, r.round]));
+	}
+
+	coldBlocks(): ColdBlock[] {
+		const blocks = this.#db.query("SELECT id, summary, created_at FROM cold_blocks ORDER BY created_at, rowid").all() as Array<
+			Omit<ColdBlock, "members">
+		>;
+		const members = this.#db.query("SELECT block_id, node_id FROM cold_members").all() as Array<{ block_id: string; node_id: string }>;
+		return blocks.map(b => ({ ...b, members: members.filter(m => m.block_id === b.id).map(m => m.node_id) }));
+	}
+
+	/** Apply one round of cold bookkeeping atomically. */
+	applyCold(change: {
+		stamp: Array<[string, number]>;
+		unstamp: string[];
+		unfold: string[];
+		dissolve: string[];
+		blocks: Array<{ summary: string; members: string[] }>;
+	}): void {
+		const goal = this.#requireGoal();
+		this.#db
+			.transaction(() => {
+				const stamp = this.#db.query("INSERT OR REPLACE INTO cold_since(node_id, round) VALUES (?, ?)");
+				for (const [id, round] of change.stamp) stamp.run(id, round);
+				const unstamp = this.#db.query("DELETE FROM cold_since WHERE node_id = ?");
+				for (const id of change.unstamp) unstamp.run(id);
+				const unfold = this.#db.query("DELETE FROM cold_members WHERE node_id = ?");
+				for (const id of change.unfold) unfold.run(id);
+				const dissolve = this.#db.query("DELETE FROM cold_blocks WHERE id = ?");
+				for (const id of change.dissolve) dissolve.run(id);
+				const block = this.#db.query("INSERT INTO cold_blocks(id, goal_id, summary, created_at) VALUES (?, ?, ?, ?)");
+				const member = this.#db.query("INSERT INTO cold_members(block_id, node_id) VALUES (?, ?)");
+				for (const b of change.blocks) {
+					const id = crypto.randomUUID();
+					block.run(id, goal.id, b.summary, Date.now());
+					for (const m of b.members) member.run(id, m);
+				}
+			})
+			.immediate();
 	}
 
 	/** Nodes an intent yielded (its facts), oldest first. */

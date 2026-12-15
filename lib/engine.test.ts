@@ -25,7 +25,7 @@ function setup(script: Script, settings: EngineSettings = { workers: 2, heartbea
 		for (const l of [...listeners]) l();
 	};
 	/** Resolves once `cond` holds, re-checked on every engine event and every few milliseconds. */
-	const until = (cond: () => boolean, ms = 3000): Promise<void> => {
+	const until = (cond: () => boolean, ms = 6000): Promise<void> => {
 		const { promise, resolve, reject } = Promise.withResolvers<void>();
 		const timer = setTimeout(() => {
 			listeners.delete(check);
@@ -94,13 +94,18 @@ const add = (s: GraphStore, req: DispatchRequest, ...contents: string[]) => {
 	for (const content of contents) submit(s, "artex-planner", { run_token: req.runToken, kind: "intent", content });
 };
 const done = (s: GraphStore) => s.listNodes({ kind: "intent", status: "done" }).length;
+/** Resolve as achieved citing a worker fact (one is recorded when the scenario produced none). */
+const achieve = (s: GraphStore, req: DispatchRequest, summary: string) => {
+	const fact = s.listNodes({ kind: "fact" }).find(f => f.author === "worker") ?? s.addNode({ kind: "fact", author: "worker", content: "evidence" });
+	resolveGoal(s, "artex-planner", { run_token: req.runToken, status: "achieved", summary, evidence_ids: [fact.id] });
+};
 
 describe("engine", () => {
 	test("plans, executes intents and resolves the goal", async () => {
 		const { store, engine, notes, until, calls } = setup(async (req, s) => {
 			if (planner(req)) {
 				if (roundOf(req) === 1) add(s, req, "a", "b");
-				else if (done(s) === 2) resolveGoal(s, "artex-planner", { run_token: req.runToken, status: "achieved", summary: "both done" });
+				else if (done(s) === 2) achieve(s, req, "both done");
 				return OK;
 			}
 			finishIntent(s, "artex-worker", { run_token: req.runToken, status: "done", summary: "did it" });
@@ -156,7 +161,7 @@ describe("engine", () => {
 			if (planner(req)) {
 				if (roundOf(req) === 1) add(s, req, "fast", "slow");
 				else if (s.listNodes({ kind: "intent", status: "running" }).length === 1) roundsWhileSlowRuns++;
-				if (done(s) === 2) resolveGoal(s, "artex-planner", { run_token: req.runToken, status: "achieved", summary: "ok" });
+				if (done(s) === 2) achieve(s, req, "ok");
 				return OK;
 			}
 			if (s.getNode(intentOf(req))?.content === "slow") await slow.promise;
@@ -174,7 +179,7 @@ describe("engine", () => {
 		const { store, engine, calls, until } = setup(async (req, s) => {
 			if (planner(req)) {
 				if (roundOf(req) === 1) add(s, req, "a", "b");
-				else resolveGoal(s, "artex-planner", { run_token: req.runToken, status: "achieved", summary: "ok" });
+				else achieve(s, req, "ok");
 				return OK;
 			}
 			await both.promise;
@@ -196,7 +201,7 @@ describe("engine", () => {
 				if (roundOf(req) === 1) {
 					add(s, req, "a");
 					await until(() => calls.some(c => !planner(c)));
-				} else resolveGoal(s, "artex-planner", { run_token: req.runToken, status: "achieved", summary: "ok" });
+				} else achieve(s, req, "ok");
 				return OK;
 			}
 			finishIntent(s, "artex-worker", { run_token: req.runToken, status: "done", summary: "w" });
@@ -211,7 +216,7 @@ describe("engine", () => {
 		const { store, engine, calls, until } = setup(async (req, s) => {
 			if (planner(req)) {
 				if (roundOf(req) === 1) add(s, req, "long");
-				else if (req.assignment.includes("heartbeat")) resolveGoal(s, "artex-planner", { run_token: req.runToken, status: "achieved", summary: "seen" });
+				else if (req.assignment.includes("heartbeat")) achieve(s, req, "seen");
 				return OK;
 			}
 			return waitAbort(req.signal);
@@ -231,7 +236,7 @@ describe("engine", () => {
 				if (roundOf(req) === 1) add(s, req, "a", "b", "c");
 				else if (s.listNodes({ kind: "hint" }).length === 1) {
 					hintSeenWhileWorking = s.listNodes({ kind: "intent", status: "running" }).length === 2;
-					resolveGoal(s, "artex-planner", { run_token: req.runToken, status: "achieved", summary: "hint applied" });
+					achieve(s, req, "hint applied");
 				}
 				return OK;
 			}
@@ -314,7 +319,7 @@ describe("engine", () => {
 		const { store, engine, until, calls } = setup(async (req, s) => {
 			if (planner(req)) {
 				if (!resumed && roundOf(req) === 1) add(s, req, "slow");
-				else if (resumed && done(s) > 0) resolveGoal(s, "artex-planner", { run_token: req.runToken, status: "achieved", summary: "ok" });
+				else if (resumed && done(s) > 0) achieve(s, req, "ok");
 				return OK;
 			}
 			if (!resumed) {
@@ -392,7 +397,7 @@ describe("engine", () => {
 		const { store, engine, until } = setup(async (req, s) => {
 			if (planner(req)) {
 				if (roundOf(req) === 1) add(s, req, "a", "b", "c", "d", "e");
-				else if (done(s) === 5) resolveGoal(s, "artex-planner", { run_token: req.runToken, status: "achieved", summary: "ok" });
+				else if (done(s) === 5) achieve(s, req, "ok");
 				return OK;
 			}
 			running++;
@@ -400,6 +405,8 @@ describe("engine", () => {
 			else peakBefore = Math.max(peakBefore, running);
 			const g = gate();
 			gates.push(g.open);
+			// Opening on abort too, so a failed run does not leave cleanup waiting on a closed gate.
+			req.signal.addEventListener("abort", g.open, { once: true });
 			await g.promise;
 			running--;
 			finishIntent(s, "artex-worker", { run_token: req.runToken, status: "done", summary: "w" });

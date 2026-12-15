@@ -1,0 +1,37 @@
+# artex-omp
+
+ARTEX-style goal engine for [omp](https://github.com/can1357/oh-my-pi): `/artex <prompt>` turns a prompt into a goal, a planner subagent splits it into intents, worker subagents execute them and record facts, and everything lands in an exploration graph stored per project in `.omp/artex/graph.sqlite`.
+
+## Install
+
+```bash
+omp plugin link ./artex-omp                    # local development (symlink)
+omp plugin install github:huynambka/artex-omp     # from GitHub
+omp plugin install --scope project github:huynambka/artex-omp
+```
+
+Restart omp after installing.
+
+## Commands
+
+| Command | Effect |
+|---|---|
+| `/artex <prompt>` | Create a goal and run it (one goal at a time) |
+| `/artex web` | Print the URL of the live graph page (started on first `/artex` use, random localhost port, token in the URL) |
+| `/artex show` | Graph as a tree inside the TUI |
+| `/artex hint <text>` | Add a user hint; the planner takes it into account next round |
+| `/artex stop` / `/artex resume` | Stop all agents (graph kept) / continue |
+| `/artex drop` | Stop and delete the goal and its graph |
+
+## Prompts
+
+The planner and worker prompts ship in `prompts/`. To customize one, copy it to your project's `.omp/agents/artex-planner.md` or `.omp/agents/artex-worker.md` (or `~/.omp/agent/agents/` for every project) and edit it; a custom file with the same `name` replaces the bundled prompt.
+
+## Develop
+
+```bash
+BUN_BE_BUN=1 omp run build:web   # rebuild web/dist
+BUN_BE_BUN=1 omp run test
+```
+
+Workers run as omp subagents without an approval prompt (subagents use `tools.approvalMode: yolo`); per-tool `deny` policies still apply. The extension uses omp exports that are not part of the documented extension API (`runSubprocess`, `discoverAgents`), verified against omp 19.6.1.

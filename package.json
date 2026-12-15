@@ -1,0 +1,14 @@
+{
+	"name": "artex-omp",
+	"version": "0.1.0",
+	"description": "ARTEX-style goal engine for omp: planner and worker subagents, an exploration graph in SQLite, and a live web view.",
+	"type": "module",
+	"files": ["extensions", "lib/*.ts", "!lib/*.test.ts", "prompts", "web/dist"],
+	"omp": {
+		"extensions": ["./extensions/artex.ts"]
+	},
+	"scripts": {
+		"build:web": "cd web && BUN_BE_BUN=1 omp install && BUN_BE_BUN=1 omp build ./index.html --outdir dist --minify",
+		"test": "BUN_BE_BUN=1 omp test lib web/src"
+	}
+}

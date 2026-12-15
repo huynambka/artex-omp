@@ -1,0 +1,78 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { startWebServer, type WebPayload, type WebServer } from "./web";
+
+const servers: WebServer[] = [];
+const dirs: string[] = [];
+afterEach(() => {
+	for (const s of servers.splice(0)) s.stop();
+	for (const d of dirs.splice(0)) fs.rmSync(d, { recursive: true, force: true });
+});
+
+function start(payload: () => WebPayload) {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "artex-web-"));
+	dirs.push(dir);
+	fs.mkdirSync(path.join(dir, "dist"));
+	fs.writeFileSync(path.join(dir, "dist", "index.html"), "<p>ok</p>");
+	fs.writeFileSync(path.join(dir, "secret.txt"), "nope");
+	const server = startWebServer({ distDir: path.join(dir, "dist"), payload });
+	servers.push(server);
+	const token = new URL(server.url).searchParams.get("token")!;
+	return { server, token, base: `http://127.0.0.1:${server.port}` };
+}
+
+async function readEvent(reader: ReadableStreamDefaultReader<Uint8Array>): Promise<WebPayload> {
+	const decoder = new TextDecoder();
+	let buf = "";
+	for (;;) {
+		const { value, done } = await reader.read();
+		if (done) throw new Error("stream ended");
+		buf += decoder.decode(value, { stream: true });
+		const match = /data: (.*)\n\n/.exec(buf);
+		if (match) return JSON.parse(match[1]!) as WebPayload;
+	}
+}
+
+describe("web server", () => {
+	test("binds to a random localhost port and serves the app", async () => {
+		const a = start(() => ({ snapshot: null, agents: [] }));
+		const b = start(() => ({ snapshot: null, agents: [] }));
+		expect(a.server.port).toBeGreaterThan(0);
+		expect(a.server.port).not.toBe(b.server.port);
+		expect(a.server.url).toStartWith("http://127.0.0.1:");
+		expect(await (await fetch(`${a.base}/`)).text()).toBe("<p>ok</p>");
+	});
+
+	test("data requires the token", async () => {
+		const { base, token } = start(() => ({ snapshot: null, agents: [] }));
+		expect((await fetch(`${base}/api/state`)).status).toBe(403);
+		expect((await fetch(`${base}/api/state?token=wrong`)).status).toBe(403);
+		const ok = await fetch(`${base}/api/state?token=${token}`);
+		expect(ok.status).toBe(200);
+		expect(await ok.json()).toEqual({ snapshot: null, agents: [] });
+	});
+
+	test("does not serve files outside dist", async () => {
+		const { base } = start(() => ({ snapshot: null, agents: [] }));
+		expect((await fetch(`${base}/..%2Fsecret.txt`)).status).toBe(404);
+		expect((await fetch(`${base}/missing.js`)).status).toBe(404);
+	});
+
+	test("events stream sends the current state and pushes changes", async () => {
+		let agents = 0;
+		const { server, base, token } = start(() => ({
+			snapshot: null,
+			agents: Array.from({ length: agents }, (_, i) => ({ id: `A${i}`, role: "worker" as const, startedAt: 0, lastLine: "" })),
+		}));
+		const res = await fetch(`${base}/api/events?token=${token}`);
+		expect(res.headers.get("content-type")).toBe("text/event-stream");
+		const reader = res.body!.getReader();
+		expect((await readEvent(reader)).agents).toHaveLength(0);
+		agents = 2;
+		server.changed();
+		expect((await readEvent(reader)).agents).toHaveLength(2);
+		await reader.cancel();
+	});
+});

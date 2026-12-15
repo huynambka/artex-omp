@@ -1,0 +1,141 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
+import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import { createDispatcher } from "../lib/dispatch";
+import { createEngine, type Engine } from "../lib/engine";
+import { ArtexError, type GraphStore, openStore } from "../lib/store";
+import { registerGraphTools } from "../lib/tools";
+import { showArtex } from "../lib/view";
+import { startWebServer, type WebServer } from "../lib/web";
+
+/** Built web UI shipped with the package. */
+const WEB_DIST = path.join(import.meta.dir, "..", "web", "dist");
+
+const USAGE = "ARTEX: dùng /artex <prompt> | show | web | hint <text> | stop | resume | drop";
+const dbPath = (cwd: string) => path.join(cwd, ".omp", "artex", "graph.sqlite");
+
+// Tool-side connections, shared by every session in this thread (main and in-process subagents).
+const toolStores = new Map<string, GraphStore>();
+function toolStore(cwd: string): GraphStore {
+	let store = toolStores.get(cwd);
+	if (!store) {
+		store = openStore(dbPath(cwd));
+		toolStores.set(cwd, store);
+	}
+	return store;
+}
+
+interface MainState {
+	store: GraphStore;
+	engine: Engine;
+	ctx: ExtensionContext;
+	web?: WebServer;
+}
+
+/** Start the graph web server on a random localhost port the first time /artex is used in a session. */
+function ensureWeb(state: MainState): WebServer | undefined {
+	if (state.web) return state.web;
+	if (!fs.existsSync(path.join(WEB_DIST, "index.html"))) {
+		state.ctx.ui.notify(`ARTEX: chưa build giao diện web (${WEB_DIST}). Chạy: BUN_BE_BUN=1 omp run build:web trong thư mục gói.`, "warning");
+		return undefined;
+	}
+	state.web = startWebServer({
+		distDir: WEB_DIST,
+		payload: () => ({ snapshot: state.store.snapshot() ?? null, agents: state.engine.agents() }),
+		onError: err => state.ctx.ui.notify(`ARTEX: web lỗi: ${err instanceof Error ? err.message : String(err)}`, "error"),
+	});
+	state.ctx.ui.notify(`ARTEX graph: ${state.web.url}`, "info");
+	return state.web;
+}
+
+export default function (pi: ExtensionAPI) {
+	pi.setLabel("ARTEX");
+	registerGraphTools(pi, toolStore);
+
+	let main: MainState | undefined;
+
+	const refreshStatus = () => {
+		if (!main) return;
+		const goal = main.store.getGoal();
+		const agents = main.engine.agents().length;
+		main.ctx.ui.setStatus("artex", goal ? `ARTEX ${goal.status} · ${agents} agent` : undefined);
+		main.web?.changed();
+	};
+
+	pi.on("session_start", async (_event, ctx) => {
+		if (ctx.agent.kind !== "main") return;
+		if (main) await main.engine.dispose();
+		main?.web?.stop();
+		main?.store.close();
+		const store = openStore(dbPath(ctx.cwd));
+		const state: MainState = {
+			store,
+			ctx,
+			engine: createEngine(store, createDispatcher(pi, () => state.ctx), {
+				notify: (msg, level) => state.ctx.ui.notify(msg, level),
+				changed: refreshStatus,
+			}),
+		};
+		main = state;
+		if (store.recoverInterrupted()) {
+			ctx.ui.notify("ARTEX: goal bị gián đoạn; dùng /artex resume để tiếp tục hoặc /artex drop để xóa.", "warning");
+		}
+		refreshStatus();
+	});
+
+	pi.on("session_shutdown", async (_event, ctx) => {
+		if (ctx.agent.kind !== "main" || !main) return;
+		const state = main;
+		main = undefined;
+		await state.engine.dispose();
+		state.web?.stop();
+		state.store.close();
+	});
+
+	pi.registerCommand("artex", {
+		description: "ARTEX goal engine: /artex <prompt> | show | hint <text> | stop | resume | drop",
+		handler: async (args, ctx) => {
+			if (ctx.agent.kind !== "main" || !main) {
+				ctx.ui.notify("ARTEX: chỉ dùng trong session chính.", "error");
+				return;
+			}
+			main.ctx = ctx;
+			const input = args.trim();
+			const [head = "", ...rest] = input.split(/\s+/);
+			const tail = input.slice(head.length).trim();
+			const isWeb = rest.length === 0 && head === "web";
+			const hadWeb = main.web !== undefined;
+			const web = ensureWeb(main);
+			try {
+				if (!input) {
+					ctx.ui.notify(USAGE, "info");
+				} else if (isWeb) {
+					if (web && hadWeb) ctx.ui.notify(`ARTEX graph: ${web.url}`, "info");
+				} else if (rest.length === 0 && head === "show") {
+					await showArtex(ctx, main.store, main.engine);
+				} else if (rest.length === 0 && head === "stop") {
+					await main.engine.stop();
+					ctx.ui.notify("ARTEX: đã dừng; dùng /artex resume để tiếp tục.", "info");
+				} else if (rest.length === 0 && head === "resume") {
+					main.engine.resume();
+					ctx.ui.notify("ARTEX: tiếp tục goal.", "info");
+				} else if (rest.length === 0 && head === "drop") {
+					await main.engine.drop();
+					ctx.ui.notify("ARTEX: đã xóa goal và graph.", "info");
+				} else if (head === "hint") {
+					if (!tail) throw new ArtexError(USAGE);
+					main.engine.hint(tail);
+					ctx.ui.notify("ARTEX: đã thêm hint.", "info");
+				} else {
+					main.engine.start(input);
+					ctx.ui.notify("ARTEX: bắt đầu goal.", "info");
+				}
+			} catch (err) {
+				if (!(err instanceof ArtexError)) throw err;
+				ctx.ui.notify(err.message, "error");
+			} finally {
+				refreshStatus();
+			}
+		},
+	});
+}

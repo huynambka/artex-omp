@@ -37,22 +37,29 @@ export interface Engine {
 	dispose(): Promise<void>;
 }
 
-export const LIMITS = { workerConcurrency: 2, maxIntentsPerRound: 5, maxPlannerRounds: 20, stopWaitMs: 15_000 } as const;
+export const LIMITS = { maxIntentsPerRound: 5, maxPlannerRounds: 20, stopWaitMs: 15_000 } as const;
+
+export interface EngineSettings {
+	/** Workers running at the same time; read at the start of every round. */
+	workers: number;
+}
 
 class GoalEngine implements Engine {
 	readonly #store: GraphStore;
 	readonly #dispatch: Dispatcher;
 	readonly #events: EngineEvents;
+	readonly #settings: () => EngineSettings;
 	readonly #agents = new Map<string, AgentView>();
 	readonly #inflight = new Set<Promise<unknown>>();
 	#controller: AbortController | undefined;
 	#hintPending = false;
 	#seq = 0;
 
-	constructor(store: GraphStore, dispatch: Dispatcher, events: EngineEvents) {
+	constructor(store: GraphStore, dispatch: Dispatcher, events: EngineEvents, settings: () => EngineSettings) {
 		this.#store = store;
 		this.#dispatch = dispatch;
 		this.#events = events;
+		this.#settings = settings;
 	}
 
 	agents(): AgentView[] {
@@ -178,7 +185,8 @@ class GoalEngine implements Engine {
 				this.#announce(generation);
 				return;
 			}
-			await this.#runWorkers(generation, pending.slice(0, LIMITS.maxIntentsPerRound), prompt, signal);
+			const workers = Math.max(1, this.#settings().workers);
+			await this.#runWorkers(generation, pending.slice(0, Math.max(LIMITS.maxIntentsPerRound, workers)), workers, prompt, signal);
 		}
 		if (this.#live(generation, signal)) {
 			this.#store.setGoalStatus("stopped");
@@ -213,7 +221,7 @@ class GoalEngine implements Engine {
 		}
 	}
 
-	async #runWorkers(generation: number, intents: GraphNode[], prompt: string, signal: AbortSignal): Promise<void> {
+	async #runWorkers(generation: number, intents: GraphNode[], workers: number, prompt: string, signal: AbortSignal): Promise<void> {
 		const queue = [...intents];
 		const lane = async (): Promise<void> => {
 			while (queue.length > 0 && this.#live(generation, signal) && !this.#hintPending) {
@@ -221,7 +229,7 @@ class GoalEngine implements Engine {
 				if (intent) await this.#runWorker(generation, intent, prompt, signal);
 			}
 		};
-		await Promise.all(Array.from({ length: Math.min(LIMITS.workerConcurrency, queue.length) }, lane));
+		await Promise.all(Array.from({ length: Math.min(workers, queue.length) }, lane));
 	}
 
 	async #runWorker(generation: number, intent: GraphNode, prompt: string, signal: AbortSignal): Promise<void> {
@@ -278,6 +286,6 @@ class GoalEngine implements Engine {
 	}
 }
 
-export function createEngine(store: GraphStore, dispatch: Dispatcher, events: EngineEvents): Engine {
-	return new GoalEngine(store, dispatch, events);
+export function createEngine(store: GraphStore, dispatch: Dispatcher, events: EngineEvents, settings: () => EngineSettings): Engine {
+	return new GoalEngine(store, dispatch, events, settings);
 }

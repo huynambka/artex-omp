@@ -19,9 +19,24 @@ Restart omp after installing.
 | `/artex <prompt>` | Create a goal and run it (one goal at a time) |
 | `/artex web` | Print the URL of the live web view (started on first `/artex` use, random localhost port, token in the URL): exploration graph, and an Agents page with each subagent's transcript |
 | `/artex show` | Fullscreen TUI: ARTEX subagents top-left (state, duration, task), the selected agent's live transcript on the right |
+| `/artex config` | Pick worker concurrency and the planner/worker model and effort (TUI picker); see below |
 | `/artex hint <text>` | Add a user hint; the planner takes it into account next round |
 | `/artex stop` / `/artex resume` | Stop all agents (graph kept) / continue |
 | `/artex drop` | Stop and delete the goal and its graph |
+
+## Config
+
+`/artex config` opens a picker in the TUI. The same settings can be set directly:
+
+```text
+/artex config show
+/artex config workers 3                                 # 1-8 workers at once (default 2)
+/artex config planner model anthropic/claude-opus-5-5   # any model omp resolves; stored as provider/id
+/artex config worker effort low                         # off | minimal | low | medium | high | xhigh | max
+/artex config worker model default                      # back to the session's model
+```
+
+Settings live in `.omp/artex/config.json` in the project. A change applies to the next agent that starts (the worker count to the next round); running agents keep theirs. With no model set, an agent uses the model of its custom `.omp/agents` file if it names one, otherwise the session's current model.
 
 ## Prompts
 

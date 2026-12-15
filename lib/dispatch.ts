@@ -1,5 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { bundledAgent, pickAgent } from "./agents";
+import { loadConfig } from "./config";
 import type { DispatchRequest, DispatchResult, Dispatcher } from "./engine";
 import { transcriptDir } from "./transcript";
 
@@ -40,6 +41,8 @@ export function createDispatcher(pi: ExtensionAPI, getCtx: () => ExtensionContex
 		try {
 			const { agents } = await host.discoverAgents(ctx.cwd);
 			const agent = pickAgent(agents, req.role, () => bundledAgent(req.role));
+			// `/artex config` picks; unset keeps omp's usual choice (agent frontmatter, else the session model).
+			const role = loadConfig(ctx.cwd)[req.role];
 			const result = await host.runSubprocess({
 				cwd: ctx.cwd,
 				agent,
@@ -55,6 +58,8 @@ export function createDispatcher(pi: ExtensionAPI, getCtx: () => ExtensionContex
 				modelRegistry: ctx.modelRegistry,
 				settings: host.settings,
 				parentActiveModelPattern: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
+				...(role.model ? { modelOverride: role.model } : {}),
+				...(role.effort ? { thinkingLevel: role.effort } : {}),
 				onProgress: (p: SubprocessProgress) => req.onProgress(progressLine(p)),
 			});
 			return {

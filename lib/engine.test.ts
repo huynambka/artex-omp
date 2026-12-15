@@ -14,7 +14,7 @@ afterEach(async () => {
 
 type Script = (req: DispatchRequest, store: GraphStore) => Promise<DispatchResult>;
 
-function setup(script: Script) {
+function setup(script: Script, settings = { workers: 2 }) {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "artex-engine-"));
 	const store = openStore(path.join(dir, "graph.sqlite"));
 	const notes: string[] = [];
@@ -47,13 +47,18 @@ function setup(script: Script) {
 				for (const l of [...listeners]) l();
 			},
 		},
+		() => settings,
 	);
 	cleanups.push(async () => {
 		await engine.dispose();
 		store.close();
 		fs.rmSync(dir, { recursive: true, force: true });
 	});
-	return { store, engine, notes, calls, until };
+	/** Re-check pending `until` conditions after test-side state changes the engine does not report. */
+	const poke = () => {
+		for (const l of [...listeners]) l();
+	};
+	return { store, engine, notes, calls, until, poke };
 }
 
 function waitAbort(signal: AbortSignal): Promise<DispatchResult> {
@@ -226,6 +231,44 @@ describe("engine", () => {
 		expect(store.recoverInterrupted()).toBe(true);
 		expect(store.getGoal()?.status).toBe("interrupted");
 		expect(store.listNodes({ kind: "intent" })[0]?.status).toBe("interrupted");
+	});
+
+	test("the configured worker count is how many workers run at once, read each round", async () => {
+		const settings = { workers: 3 };
+		const gates: Array<() => void> = [];
+		let round = 0;
+		let running = 0;
+		const peak = new Map<number, number>();
+		const { store, engine, until, poke } = setup(async (req, s) => {
+			if (planner(req)) {
+				round = roundOf(req);
+				const add = round === 1 ? ["a", "b", "c", "d"] : round === 2 ? ["e", "f"] : [];
+				for (const c of add) submit(s, "artex-planner", { run_token: req.runToken, kind: "intent", content: c });
+				if (add.length === 0) resolveGoal(s, "artex-planner", { run_token: req.runToken, status: "achieved", summary: "ok" });
+				return OK;
+			}
+			running++;
+			peak.set(round, Math.max(peak.get(round) ?? 0, running));
+			const { promise, resolve } = Promise.withResolvers<void>();
+			gates.push(resolve);
+			poke();
+			await promise;
+			running--;
+			finishIntent(s, "artex-worker", { run_token: req.runToken, status: "done", summary: "w" });
+			return OK;
+		}, settings);
+		engine.start("g");
+		await until(() => gates.length === 3);
+		// A change applies from the next round; the running round keeps its workers.
+		settings.workers = 1;
+		while (store.getGoal()?.status === "running") {
+			await until(() => gates.length > 0 || store.getGoal()?.status !== "running");
+			gates.shift()?.();
+		}
+		expect(store.getGoal()?.status).toBe("achieved");
+		expect(store.listNodes({ kind: "intent", status: "done" })).toHaveLength(6);
+		expect(peak.get(1)).toBe(3);
+		expect(peak.get(2)).toBe(1);
 	});
 
 	test("hint without goal is rejected", () => {

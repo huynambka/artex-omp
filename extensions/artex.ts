@@ -1,6 +1,8 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import { loadConfig } from "../lib/config";
+import { runConfigCommand } from "../lib/config-command";
 import { createDispatcher } from "../lib/dispatch";
 import { createEngine, type Engine } from "../lib/engine";
 import { ArtexError, type GraphStore, openStore } from "../lib/store";
@@ -12,7 +14,7 @@ import { startWebServer, type WebServer } from "../lib/web";
 /** Built web UI shipped with the package. */
 const WEB_DIST = path.join(import.meta.dir, "..", "web", "dist");
 
-const USAGE = "ARTEX: dùng /artex <prompt> | show | web | hint <text> | stop | resume | drop";
+const USAGE = "ARTEX: dùng /artex <prompt> | show | web | config | hint <text> | stop | resume | drop";
 const dbPath = (cwd: string) => path.join(cwd, ".omp", "artex", "graph.sqlite");
 
 // Tool-side connections, shared by every session in this thread (main and in-process subagents).
@@ -79,10 +81,15 @@ export default function (pi: ExtensionAPI) {
 		const state: MainState = {
 			store,
 			ctx,
-			engine: createEngine(store, createDispatcher(pi, () => state.ctx), {
-				notify: (msg, level) => state.ctx.ui.notify(msg, level),
-				changed: refreshStatus,
-			}),
+			engine: createEngine(
+				store,
+				createDispatcher(pi, () => state.ctx),
+				{
+					notify: (msg, level) => state.ctx.ui.notify(msg, level),
+					changed: refreshStatus,
+				},
+				() => ({ workers: loadConfig(state.ctx.cwd).workers }),
+			),
 		};
 		main = state;
 		if (store.recoverInterrupted()) {
@@ -132,6 +139,8 @@ export default function (pi: ExtensionAPI) {
 					await main.engine.drop();
 					if (goalId) fs.rmSync(transcriptDir(ctx.cwd, goalId), { recursive: true, force: true });
 					ctx.ui.notify("ARTEX: đã xóa goal và graph.", "info");
+				} else if (head === "config") {
+					await runConfigCommand(ctx, rest);
 				} else if (head === "hint") {
 					if (!tail) throw new ArtexError(USAGE);
 					main.engine.hint(tail);

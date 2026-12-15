@@ -30,8 +30,8 @@ describe("/artex completions", () => {
 	});
 
 	test("free text gets no suggestions", () => {
-		expect(labels("tìm hiểu repo")).toBeNull();
-		expect(labels("hint thử ")).toBeNull();
+		expect(labels("explore the repo")).toBeNull();
+		expect(labels("hint try ")).toBeNull();
 		expect(labels("xyz")).toBeNull();
 		expect(labels("config planner effort high ")).toBeNull();
 	});

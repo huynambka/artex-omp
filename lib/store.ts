@@ -107,7 +107,7 @@ export class GraphStore {
 
 	#requireGoal(): Goal {
 		const goal = this.getGoal();
-		if (!goal) throw new ArtexError("chưa có goal.");
+		if (!goal) throw new ArtexError("no goal.");
 		return goal;
 	}
 
@@ -118,7 +118,7 @@ export class GraphStore {
 	createGoal(prompt: string): Goal {
 		const create = this.#db.transaction(() => {
 			const existing = this.getGoal();
-			if (existing) throw new ArtexError(`goal đang tồn tại (${existing.status}). Dùng /artex drop trước khi tạo goal mới.`);
+			if (existing) throw new ArtexError(`a goal already exists (${existing.status}). Use /artex drop before creating a new one.`);
 			const now = Date.now();
 			const goal: Goal = {
 				id: crypto.randomUUID(),
@@ -142,7 +142,7 @@ export class GraphStore {
 		} catch (err) {
 			if (err instanceof ArtexError) throw err;
 			if (String((err as Error).message).includes("UNIQUE")) {
-				throw new ArtexError("goal đang tồn tại. Dùng /artex drop trước khi tạo goal mới.");
+				throw new ArtexError("a goal already exists. Use /artex drop before creating a new one.");
 			}
 			throw err;
 		}

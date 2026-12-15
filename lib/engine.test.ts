@@ -102,7 +102,7 @@ describe("engine", () => {
 	test("refuses a second goal", async () => {
 		const { engine } = setup(req => waitAbort(req.signal));
 		engine.start("one");
-		expect(() => engine.start("two")).toThrow(/goal đang tồn tại/);
+		expect(() => engine.start("two")).toThrow(/a goal already exists/);
 	});
 
 	test("planner without intents blocks the goal", async () => {
@@ -157,7 +157,7 @@ describe("engine", () => {
 		await engine.stop();
 		expect(store.getGoal()?.status).toBe("stopped");
 		expect(store.listNodes({ kind: "intent" })[0]?.status).toBe("interrupted");
-		expect(String(lateWrite)).toContain("run không còn hiệu lực");
+		expect(String(lateWrite)).toContain("run is no longer valid");
 		expect(store.listNodes({ kind: "fact" })).toHaveLength(0);
 
 		resumed = true;
@@ -171,10 +171,10 @@ describe("engine", () => {
 
 	test("resume rules", async () => {
 		const { store, engine, until } = setup(async () => OK);
-		expect(() => engine.resume()).toThrow(/chưa có goal/);
+		expect(() => engine.resume()).toThrow(/no goal/);
 		engine.start("g");
 		await until(() => store.getGoal()?.status === "blocked");
-		expect(() => engine.resume()).toThrow(/goal đã kết thúc \(blocked\)/);
+		expect(() => engine.resume()).toThrow(/the goal has finished \(blocked\)/);
 	});
 
 	test("drop while running removes everything", async () => {
@@ -273,6 +273,6 @@ describe("engine", () => {
 
 	test("hint without goal is rejected", () => {
 		const { engine } = setup(async () => OK);
-		expect(() => engine.hint("x")).toThrow(/chưa có goal/);
+		expect(() => engine.hint("x")).toThrow(/no goal/);
 	});
 });

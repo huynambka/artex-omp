@@ -174,21 +174,21 @@ export function renderModelPicker(
 		const mark = (key === SESSION_ROW ? opts.current === undefined : key === opts.current) ? "●" : " ";
 		const chosen = state.focus === "models" && i === state.modelCursor;
 		const e = key === SESSION_ROW ? undefined : byKey.get(key);
-		const label = key === SESSION_ROW ? `(model của session)${opts.session ? ` · ${opts.session.key}` : ""}` : key;
+		const label = key === SESSION_ROW ? `(session model)${opts.session ? ` · ${opts.session.key}` : ""}` : key;
 		const tail = e ? meta(e) : "";
 		// Cursor, mark and three spaces, plus the column's leading space.
 		const room = Math.max(1, rightW - 6 - tail.length);
 		const text = `${chosen ? "❯" : " "} ${mark} ${label.length > room ? `${label.slice(0, room - 1)}…` : label.padEnd(room)} ${tail}`;
 		right.push(chosen ? style.select(fit(text, rightW - 1)) : key === SESSION_ROW ? style.accent(text) : text);
 	}
-	if (view.rows.length === 1 && state.query) right.push(style.muted(`  Không có model nào khớp "${state.query}"`));
+	if (view.rows.length === 1 && state.query) right.push(style.muted(`  No model matches "${state.query}"`));
 	while (right.length < bodyH - 1) right.push("");
 	const hovered = state.focus === "models" ? view.rows[state.modelCursor] : undefined;
 	const detailOf = hovered === SESSION_ROW ? opts.session : hovered ? byKey.get(hovered) : undefined;
 	right.push(style.muted(detailOf ? modelDetail(detailOf) : ""));
 
 	const body = Array.from({ length: bodyH }, (_, i) => `${leftCol[i] ?? " ".repeat(leftW)}${sep}${fit(` ${right[i] ?? ""}`, rightW)}`);
-	return box(opts.title, body, "⏎ chọn · ↑/↓ di chuyển · ←/→ provider · gõ để tìm · ⎋ đóng", width, style, fit);
+	return box(opts.title, body, "⏎ select · ↑/↓ move · ←/→ providers · type to search · ⎋ close", width, style, fit);
 }
 
 export function modelDetail(e: ModelEntry): string {
@@ -226,6 +226,6 @@ export function renderEffortPicker(
 		const text = `${i === cursor ? "❯" : " "} ${mark} ${label.padEnd(32)}${info}`;
 		return i === cursor ? style.select(fit(text, Math.max(10, width - 2))) : text;
 	});
-	if (model && !model.reasoning) body.push(style.muted(`  ${model.key} không hỗ trợ reasoning.`));
-	return box(opts.title, body, "⏎ chọn · ↑/↓ di chuyển · ⎋ đóng", width, style, fit);
+	if (model && !model.reasoning) body.push(style.muted(`  ${model.key} does not support reasoning.`));
+	return box(opts.title, body, "⏎ select · ↑/↓ move · ⎋ close", width, style, fit);
 }

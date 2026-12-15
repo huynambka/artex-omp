@@ -28,10 +28,10 @@ function latestDigest(store: GraphStore): GraphNode | undefined {
 
 function requireRun(store: GraphStore, agentName: string | undefined, token: string, role: Role): Run {
 	const run = store.activeRun(token);
-	if (!run) throw new ArtexError("run không còn hiệu lực");
+	if (!run) throw new ArtexError("run is no longer valid");
 	const actual = roleOf(agentName);
 	if (actual !== role || run.role !== role) {
-		throw new ArtexError(`chỉ ${role} được dùng tool này (agent: ${agentName ?? "unknown"})`);
+		throw new ArtexError(`only the ${role} may use this tool (agent: ${agentName ?? "unknown"})`);
 	}
 	return run;
 }
@@ -79,24 +79,24 @@ export function submit(
 	params: { run_token: string; kind: string; content: string; derived_from?: string[] },
 ): string {
 	const run = store.activeRun(params.run_token);
-	if (!run) throw new ArtexError("run không còn hiệu lực");
+	if (!run) throw new ArtexError("run is no longer valid");
 	const role = roleOf(agentName);
 	if (role === "other" || run.role !== role) {
-		throw new ArtexError(`agent ${agentName ?? "unknown"} không được ghi vào graph`);
+		throw new ArtexError(`agent ${agentName ?? "unknown"} may not write to the graph`);
 	}
-	if (params.kind === "hint") throw new ArtexError("hint chỉ do người dùng tạo");
+	if (params.kind === "hint") throw new ArtexError("hints are written by the user only");
 	const kind = params.kind as NodeKind;
-	if (!ALLOWED[role].includes(kind)) throw new ArtexError(`${role} không được ghi node ${params.kind}`);
+	if (!ALLOWED[role].includes(kind)) throw new ArtexError(`${role} may not write ${params.kind} nodes`);
 	const content = params.content.trim();
-	if (!content || content.length > MAX_CONTENT) throw new ArtexError(`content phải dài 1..${MAX_CONTENT} ký tự`);
+	if (!content || content.length > MAX_CONTENT) throw new ArtexError(`content must be 1..${MAX_CONTENT} characters`);
 	const goalNode = store.goalNode();
-	if (!goalNode) throw new ArtexError("chưa có goal.");
+	if (!goalNode) throw new ArtexError("no goal.");
 	const edges: NewEdge[] = [];
 	if (kind === "intent") edges.push({ from: goalNode.id, to: "$self", kind: "spawns" });
 	if (kind === "digest") edges.push({ from: "$self", to: goalNode.id, kind: "summarizes" });
 	if (kind === "fact" && run.intent_id) edges.push({ from: run.intent_id, to: "$self", kind: "yields" });
 	for (const id of params.derived_from ?? []) {
-		if (store.getNode(id)?.goal_id !== run.goal_id) throw new ArtexError(`derived_from không hợp lệ: ${id}`);
+		if (store.getNode(id)?.goal_id !== run.goal_id) throw new ArtexError(`invalid derived_from: ${id}`);
 		edges.push({ from: "$self", to: id, kind: "derived_from" });
 	}
 	const node = store.addNode({ kind, content, author: role, status: kind === "intent" ? "pending" : undefined }, edges);
@@ -109,7 +109,7 @@ export function finishIntent(
 	params: { run_token: string; status: "done" | "failed"; summary: string },
 ): string {
 	const run = requireRun(store, agentName, params.run_token, "worker");
-	if (!run.intent_id) throw new ArtexError("run không gắn với intent");
+	if (!run.intent_id) throw new ArtexError("run is not tied to an intent");
 	store.setIntentStatus(run.intent_id, params.status);
 	store.addNode({ kind: "fact", content: `[${params.status}] ${params.summary.trim()}`, author: "worker" }, [
 		{ from: run.intent_id, to: "$self", kind: "yields" },

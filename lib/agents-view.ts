@@ -74,7 +74,7 @@ export function renderShow(input: ShowInput, style: ShowStyle, fit: Fit): ShowOu
 		return { rows: rows.slice(0, height), scroll, page };
 	};
 	if (!input.goal) {
-		rows.push(fit(style.bold(" ARTEX"), width), fit(" ARTEX: chưa có goal. Dùng /artex <prompt>", width));
+		rows.push(fit(style.bold(" ARTEX"), width), fit(" ARTEX: no goal. Use /artex <prompt>", width));
 		return done(0, 0);
 	}
 
@@ -86,7 +86,7 @@ export function renderShow(input: ShowInput, style: ShowStyle, fit: Fit): ShowOu
 	// Left top: the agent list (two rows per agent), scrolled to keep the cursor visible.
 	const listH = input.agents.length === 0 ? 1 : Math.max(4, Math.min(input.agents.length * 2, Math.floor(bodyH * 0.6)));
 	const list: string[] = [];
-	if (input.agents.length === 0) list.push(style.muted(" Chưa có agent nào chạy."));
+	if (input.agents.length === 0) list.push(style.muted(" No agents have run yet."));
 	input.agents.forEach((row, i) => {
 		const state = agentState(row);
 		const head = ` ${MARK[state]} ${row.run.role.padEnd(7)} ${seconds(row.run, input.now)}`;
@@ -115,7 +115,7 @@ export function renderShow(input: ShowInput, style: ShowStyle, fit: Fit): ShowOu
 		: " Transcript";
 	const right = [style.bold(title)];
 	if (selected && lines.length === 0) {
-		right.push(style.muted(selected.run.agent_id ? " (chưa có transcript)" : " (agent chạy trước khi ARTEX lưu transcript)"));
+		right.push(style.muted(selected.run.agent_id ? " (no transcript yet)" : " (agent ran before ARTEX stored transcripts)"));
 	}
 	right.push(...lines.slice(scroll, scroll + pageH).map(l => ` ${l}`));
 

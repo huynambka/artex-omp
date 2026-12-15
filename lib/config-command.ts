@@ -14,21 +14,21 @@ import {
 import { ArtexError, type Role } from "./store";
 import { fitAnsi } from "./view";
 
-const SESSION_MODEL = "(model của session)";
-const DEFAULT_EFFORT = "(mặc định của model)";
-const DONE = "Xong";
+const SESSION_MODEL = "(session model)";
+const DEFAULT_EFFORT = "(model default)";
+const DONE = "Done";
 
 /** A model name as the user typed it → the exact `provider/id` omp resolves it to. */
 function resolveModel(ctx: ExtensionContext, spec: string): string {
 	const model = ctx.models.resolve(spec);
-	if (!model) throw new ArtexError(`không tìm thấy model "${spec}". Dùng provider/id, ví dụ anthropic/claude-opus-5-5.`);
+	if (!model) throw new ArtexError(`model "${spec}" not found. Use provider/id, e.g. anthropic/claude-opus-5-5.`);
 	return `${model.provider}/${model.id}`;
 }
 
 function save(ctx: ExtensionContext, change: ConfigChange): void {
 	const next = applyChange(loadConfig(ctx.cwd), change);
 	saveConfig(ctx.cwd, next);
-	ctx.ui.notify(`${describeConfig(next)} (áp dụng từ agent / vòng tiếp theo)`, "info");
+	ctx.ui.notify(`${describeConfig(next)} (applies from the next agent / round)`, "info");
 }
 
 const ROLE_LABEL: Record<Role, string> = { planner: "Planner", worker: "Worker" };
@@ -135,7 +135,7 @@ async function pickEffort(ctx: ExtensionContext, role: Role): Promise<ConfigChan
 	const model = cfg.model ? modelEntries(ctx).find(e => e.key === cfg.model) : toModelEntry(ctx.models.current());
 	const rows = effortRows(model);
 	let cursor = Math.max(0, rows.indexOf(cfg.effort ?? "default"));
-	const title = `ARTEX · ${ROLE_LABEL[role]} effort · ${model?.key ?? "model không xác định"}`;
+	const title = `ARTEX · ${ROLE_LABEL[role]} effort · ${model?.key ?? "unknown model"}`;
 	const picked = await ctx.ui.custom<string | undefined>(
 		(ui, theme, _keys, done) => ({
 			render(width: number): string[] {
@@ -161,9 +161,9 @@ async function interactive(ctx: ExtensionContext): Promise<void> {
 		const cfg = loadConfig(ctx.cwd);
 		const entries: Array<[string, () => Promise<ConfigChange | undefined>]> = [
 			[
-				`Worker chạy song song: ${cfg.workers}`,
+				`Parallel workers: ${cfg.workers}`,
 				async () => {
-					const choice = await ctx.ui.select(`Số worker chạy song song (hiện tại: ${cfg.workers})`, Array.from({ length: MAX_WORKERS }, (_, i) => String(i + 1)));
+					const choice = await ctx.ui.select(`Parallel workers (current: ${cfg.workers})`, Array.from({ length: MAX_WORKERS }, (_, i) => String(i + 1)));
 					return choice === undefined ? undefined : { kind: "workers", value: Number(choice) };
 				},
 			],

@@ -38,7 +38,7 @@ describe("parseConfigArgs / applyChange", () => {
 	test("workers must be 1-8", () => {
 		expect(parseConfigArgs(["workers", "3"])).toEqual({ kind: "workers", value: 3 });
 		expect(() => parseConfigArgs(["workers", "0"])).toThrow(ArtexError);
-		expect(() => parseConfigArgs(["workers", "9"])).toThrow(/từ 1 đến 8/);
+		expect(() => parseConfigArgs(["workers", "9"])).toThrow(/from 1 to 8/);
 		expect(() => parseConfigArgs(["workers", "2.5"])).toThrow(ArtexError);
 	});
 
@@ -46,7 +46,7 @@ describe("parseConfigArgs / applyChange", () => {
 		expect(parseConfigArgs(["planner", "model", "openai/gpt-6"])).toEqual({ kind: "model", role: "planner", value: "openai/gpt-6" });
 		expect(parseConfigArgs(["worker", "effort", "high"])).toEqual({ kind: "effort", role: "worker", value: "high" });
 		expect(parseConfigArgs(["worker", "effort", "default"])).toEqual({ kind: "effort", role: "worker", value: undefined });
-		expect(() => parseConfigArgs(["worker", "effort", "turbo"])).toThrow(/effort phải là/);
+		expect(() => parseConfigArgs(["worker", "effort", "turbo"])).toThrow(/effort must be/);
 		expect(() => parseConfigArgs(["boss", "model", "x"])).toThrow(/\/artex config/);
 	});
 

@@ -77,7 +77,7 @@ export function parseConfigArgs(args: string[]): ConfigChange {
 	const [first, second, third, ...rest] = args;
 	if (first === "workers" && second !== undefined && third === undefined) {
 		const n = Number(second);
-		if (!Number.isInteger(n) || n < 1 || n > MAX_WORKERS) throw new ArtexError(`số worker phải là số nguyên từ 1 đến ${MAX_WORKERS}.`);
+		if (!Number.isInteger(n) || n < 1 || n > MAX_WORKERS) throw new ArtexError(`workers must be an integer from 1 to ${MAX_WORKERS}.`);
 		return { kind: "workers", value: n };
 	}
 	if ((first === "planner" || first === "worker") && third !== undefined && rest.length === 0) {
@@ -85,7 +85,7 @@ export function parseConfigArgs(args: string[]): ConfigChange {
 		if (second === "model") return { kind: "model", role, value: RESET.has(third) ? undefined : third };
 		if (second === "effort") {
 			if (RESET.has(third)) return { kind: "effort", role, value: undefined };
-			if (!isEffort(third)) throw new ArtexError(`effort phải là một trong: ${EFFORTS.join(", ")}, default.`);
+			if (!isEffort(third)) throw new ArtexError(`effort must be one of: ${EFFORTS.join(", ")}, default.`);
 			return { kind: "effort", role, value: third };
 		}
 	}
@@ -102,7 +102,7 @@ export function applyChange(config: ArtexConfig, change: ConfigChange): ArtexCon
 }
 
 export function describeRole(role: RoleConfig): string {
-	return `${role.model ?? "model của session"} · effort ${role.effort ?? "mặc định"}`;
+	return `${role.model ?? "session model"} · effort ${role.effort ?? "default"}`;
 }
 
 export function describeConfig(config: ArtexConfig): string {

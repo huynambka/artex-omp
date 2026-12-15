@@ -75,15 +75,15 @@ class GoalEngine implements Engine {
 	hint(text: string): void {
 		const goal = this.#store.getGoal();
 		const goalNode = this.#store.goalNode();
-		if (!goal || !goalNode) throw new ArtexError("chưa có goal.");
+		if (!goal || !goalNode) throw new ArtexError("no goal.");
 		this.#store.addNode({ kind: "hint", author: "user", content: text }, [{ from: "$self", to: goalNode.id, kind: "informs" }]);
 		this.#hintPending = true;
-		if (goal.status !== "running") this.#events.notify(`ARTEX: đã lưu hint; goal đang ${goal.status}.`, "info");
+		if (goal.status !== "running") this.#events.notify(`ARTEX: hint saved; the goal is ${goal.status}.`, "info");
 		this.#events.changed();
 	}
 
 	async stop(): Promise<void> {
-		if (!this.#store.getGoal()) throw new ArtexError("chưa có goal.");
+		if (!this.#store.getGoal()) throw new ArtexError("no goal.");
 		await this.#halt();
 		this.#store.setIntentStatusWhere("running", "interrupted");
 		this.#store.endAllRuns();
@@ -93,10 +93,10 @@ class GoalEngine implements Engine {
 
 	resume(): void {
 		const goal = this.#store.getGoal();
-		if (!goal) throw new ArtexError("chưa có goal.");
-		if (goal.status === "running") throw new ArtexError("goal đang chạy.");
+		if (!goal) throw new ArtexError("no goal.");
+		if (goal.status === "running") throw new ArtexError("the goal is running.");
 		if (goal.status === "achieved" || goal.status === "blocked") {
-			throw new ArtexError(`goal đã kết thúc (${goal.status}); dùng /artex drop.`);
+			throw new ArtexError(`the goal has finished (${goal.status}); use /artex drop.`);
 		}
 		this.#store.setIntentStatusWhere("interrupted", "pending");
 		this.#store.bumpGeneration();
@@ -106,7 +106,7 @@ class GoalEngine implements Engine {
 	}
 
 	async drop(): Promise<void> {
-		if (!this.#store.getGoal()) throw new ArtexError("chưa có goal.");
+		if (!this.#store.getGoal()) throw new ArtexError("no goal.");
 		await this.#halt();
 		this.#store.drop();
 		this.#events.changed();
@@ -157,7 +157,7 @@ class GoalEngine implements Engine {
 			.catch(err => {
 				if (!this.#live(generation, controller.signal)) return;
 				this.#store.setGoalStatus("stopped");
-				this.#events.notify(`ARTEX: lỗi engine: ${err instanceof Error ? err.message : String(err)}`, "error");
+				this.#events.notify(`ARTEX: engine error: ${err instanceof Error ? err.message : String(err)}`, "error");
 			})
 			.finally(() => this.#events.changed());
 		this.#track(loop);
@@ -181,7 +181,7 @@ class GoalEngine implements Engine {
 			}
 			const pending = this.#store.listNodes({ kind: "intent", status: "pending" });
 			if (pending.length === 0) {
-				this.#store.setGoalStatus("blocked", "Planner không tạo intent mới");
+				this.#store.setGoalStatus("blocked", "Planner added no new intents");
 				this.#announce(generation);
 				return;
 			}
@@ -191,7 +191,7 @@ class GoalEngine implements Engine {
 		if (this.#live(generation, signal)) {
 			this.#store.setGoalStatus("stopped");
 			this.#events.notify(
-				`ARTEX: dừng sau ${LIMITS.maxPlannerRounds} vòng planner; dùng /artex resume để tiếp tục.`,
+				`ARTEX: stopped after ${LIMITS.maxPlannerRounds} planner rounds; use /artex resume to continue.`,
 				"warning",
 			);
 		}
@@ -217,7 +217,7 @@ class GoalEngine implements Engine {
 		const result = await this.#run({ role: "planner", goalId: run.goal_id, runToken: run.token, assignment, id, signal });
 		this.#store.endRun(run.token);
 		if (!result.ok && !result.aborted && this.#live(generation, signal)) {
-			throw new ArtexError(`planner lỗi: ${result.error ?? result.output.slice(0, 300)}`);
+			throw new ArtexError(`planner failed: ${result.error ?? result.output.slice(0, 300)}`);
 		}
 	}
 

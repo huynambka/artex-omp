@@ -15,7 +15,7 @@ import { startWebServer, type WebServer } from "../lib/web";
 /** Built web UI shipped with the package. */
 const WEB_DIST = path.join(import.meta.dir, "..", "web", "dist");
 
-const USAGE = "ARTEX: dùng /artex <prompt> | show | web | config | hint <text> | stop | resume | drop";
+const USAGE = "ARTEX: usage: /artex <prompt> | show | web | config | hint <text> | stop | resume | drop";
 const dbPath = (cwd: string) => path.join(cwd, ".omp", "artex", "graph.sqlite");
 
 // Tool-side connections, shared by every session in this thread (main and in-process subagents).
@@ -40,7 +40,7 @@ interface MainState {
 function ensureWeb(state: MainState): WebServer | undefined {
 	if (state.web) return state.web;
 	if (!fs.existsSync(path.join(WEB_DIST, "index.html"))) {
-		state.ctx.ui.notify(`ARTEX: chưa build giao diện web (${WEB_DIST}). Chạy: BUN_BE_BUN=1 omp run build:web trong thư mục gói.`, "warning");
+		state.ctx.ui.notify(`ARTEX: web UI is not built (${WEB_DIST}). Run BUN_BE_BUN=1 omp run build:web in the package directory.`, "warning");
 		return undefined;
 	}
 	const reader = new TranscriptReader();
@@ -53,7 +53,7 @@ function ensureWeb(state: MainState): WebServer | undefined {
 			if (!goal || !state.store.listRuns().some(r => r.agent_id === agentId)) return undefined;
 			return reader.read(transcriptFile(state.ctx.cwd, goal.id, agentId));
 		},
-		onError: err => state.ctx.ui.notify(`ARTEX: web lỗi: ${err instanceof Error ? err.message : String(err)}`, "error"),
+		onError: err => state.ctx.ui.notify(`ARTEX: web error: ${err instanceof Error ? err.message : String(err)}`, "error"),
 	});
 	state.ctx.ui.notify(`ARTEX graph: ${state.web.url}`, "info");
 	return state.web;
@@ -94,7 +94,7 @@ export default function (pi: ExtensionAPI) {
 		};
 		main = state;
 		if (store.recoverInterrupted()) {
-			ctx.ui.notify("ARTEX: goal bị gián đoạn; dùng /artex resume để tiếp tục hoặc /artex drop để xóa.", "warning");
+			ctx.ui.notify("ARTEX: the goal was interrupted; use /artex resume to continue or /artex drop to delete it.", "warning");
 		}
 		refreshStatus();
 	});
@@ -114,7 +114,7 @@ export default function (pi: ExtensionAPI) {
 			artexCompletions(prefix, () => (main ? main.ctx.models.list().map(m => `${m.provider}/${m.id}`) : [])),
 		handler: async (args, ctx) => {
 			if (ctx.agent.kind !== "main" || !main) {
-				ctx.ui.notify("ARTEX: chỉ dùng trong session chính.", "error");
+				ctx.ui.notify("ARTEX: only available in the main session.", "error");
 				return;
 			}
 			main.ctx = ctx;
@@ -133,24 +133,24 @@ export default function (pi: ExtensionAPI) {
 					await showArtex(ctx, main.store, main.engine);
 				} else if (rest.length === 0 && head === "stop") {
 					await main.engine.stop();
-					ctx.ui.notify("ARTEX: đã dừng; dùng /artex resume để tiếp tục.", "info");
+					ctx.ui.notify("ARTEX: stopped; use /artex resume to continue.", "info");
 				} else if (rest.length === 0 && head === "resume") {
 					main.engine.resume();
-					ctx.ui.notify("ARTEX: tiếp tục goal.", "info");
+					ctx.ui.notify("ARTEX: goal resumed.", "info");
 				} else if (rest.length === 0 && head === "drop") {
 					const goalId = main.store.getGoal()?.id;
 					await main.engine.drop();
 					if (goalId) fs.rmSync(transcriptDir(ctx.cwd, goalId), { recursive: true, force: true });
-					ctx.ui.notify("ARTEX: đã xóa goal và graph.", "info");
+					ctx.ui.notify("ARTEX: goal and graph deleted.", "info");
 				} else if (head === "config") {
 					await runConfigCommand(ctx, rest);
 				} else if (head === "hint") {
 					if (!tail) throw new ArtexError(USAGE);
 					main.engine.hint(tail);
-					ctx.ui.notify("ARTEX: đã thêm hint.", "info");
+					ctx.ui.notify("ARTEX: hint added.", "info");
 				} else {
 					main.engine.start(input);
-					ctx.ui.notify("ARTEX: bắt đầu goal.", "info");
+					ctx.ui.notify("ARTEX: goal started.", "info");
 				}
 			} catch (err) {
 				if (!(err instanceof ArtexError)) throw err;

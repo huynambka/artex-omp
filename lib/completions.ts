@@ -12,25 +12,25 @@ export interface CompletionItem {
 type Option = [label: string, description: string];
 
 const TOP: Option[] = [
-	["show", "Xem agent và transcript trong TUI"],
-	["web", "Mở giao diện web (graph + agents)"],
-	["config", "Worker song song, model/effort cho planner và worker"],
-	["hint", "Gửi gợi ý cho planner: hint <text>"],
-	["stop", "Dừng goal, giữ graph"],
-	["resume", "Chạy tiếp goal đã dừng"],
-	["drop", "Xóa goal, graph và transcript"],
+	["show", "Agents and transcripts in the TUI"],
+	["web", "Open the web view (graph + agents)"],
+	["config", "Parallel workers, planner/worker model and effort"],
+	["hint", "Send the planner a hint: hint <text>"],
+	["stop", "Stop the goal, keep the graph"],
+	["resume", "Continue a stopped goal"],
+	["drop", "Delete the goal, graph and transcripts"],
 ];
 
 const CONFIG: Option[] = [
-	["show", "In cấu hình hiện tại"],
-	["workers", `Số worker chạy song song (1-${MAX_WORKERS})`],
-	["planner", "Model / effort của planner"],
-	["worker", "Model / effort của worker"],
+	["show", "Print the current config"],
+	["workers", `Workers running in parallel (1-${MAX_WORKERS})`],
+	["planner", "Planner model / effort"],
+	["worker", "Worker model / effort"],
 ];
 
 const ROLE_FIELDS: Option[] = [
-	["model", "provider/id, hoặc default = model của session"],
-	["effort", "Mức reasoning, hoặc default = mặc định của model"],
+	["model", "provider/id, or default = the session model"],
+	["effort", "Reasoning level, or default = the model's default"],
 ];
 
 const MODEL_LIMIT = 30;
@@ -60,12 +60,12 @@ export function artexCompletions(prefix: string, modelKeys: () => string[]): Com
 	if (done.length === 2) return options(done, partial, ROLE_FIELDS, false);
 	if (done.length !== 3) return null;
 	if (field === "effort") {
-		return options(done, partial, [["default", "Mặc định của model"], ...EFFORTS.map((e): Option => [e, EFFORT_INFO[e]])], true);
+		return options(done, partial, [["default", "The model's default"], ...EFFORTS.map((e): Option => [e, EFFORT_INFO[e]])], true);
 	}
 	if (field === "model") {
 		const p = partial.toLowerCase();
 		const keys = [...new Set(modelKeys())].filter(k => k.toLowerCase().includes(p)).sort().slice(0, MODEL_LIMIT);
-		const opts: Option[] = [...("default".startsWith(p) ? [["default", "Model của session"] as Option] : []), ...keys.map((k): Option => [k, ""])];
+		const opts: Option[] = [...("default".startsWith(p) ? [["default", "The session model"] as Option] : []), ...keys.map((k): Option => [k, ""])];
 		if (opts.length === 0) return null;
 		const lead = `${done.join(" ")} `;
 		return opts.map(([label, description]) => ({ value: `${lead}${label}`, label, ...(description ? { description } : {}) }));

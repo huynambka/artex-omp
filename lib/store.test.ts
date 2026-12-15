@@ -22,7 +22,7 @@ describe("GraphStore", () => {
 		const b = openStore(file);
 		a.createGoal("first");
 		expect(() => a.createGoal("again")).toThrow(ArtexError);
-		expect(() => b.createGoal("other connection")).toThrow(/goal đang tồn tại/);
+		expect(() => b.createGoal("other connection")).toThrow(/a goal already exists/);
 		expect(b.getGoal()?.prompt).toBe("first");
 		a.close();
 		b.close();

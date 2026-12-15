@@ -60,7 +60,7 @@ describe("effort choices", () => {
 		expect(rows.find(r => r.includes("low"))).toContain("»");
 		expect(rows.find(r => r.includes(" high "))).toContain("● high");
 		expect(text).not.toContain("medium");
-		expect(renderEffortPicker(entries[2], 0, { title: "t" }, 80, style, fit).join("\n")).toContain("không hỗ trợ reasoning");
+		expect(renderEffortPicker(entries[2], 0, { title: "t" }, 80, style, fit).join("\n")).toContain("does not support reasoning");
 	});
 });
 
@@ -76,7 +76,7 @@ describe("model picker", () => {
 		expect(text).toContain("ARTEX · Planner model");
 		expect(text).toContain("All models   3".slice(0, 12));
 		expect(text).toContain("anthropic");
-		expect(text).toContain("(model của session) · opencode-go/deepseek-v4.1-flash");
+		expect(text).toContain("(session model) · opencode-go/deepseek-v4.1-flash");
 		const opusRow = rows.find(r => r.includes("anthropic/claude-opus-5-5"))!;
 		expect(opusRow).toContain("● anthropic/claude-opus-5-5");
 		expect(opusRow).toContain("$4/20");
@@ -86,6 +86,6 @@ describe("model picker", () => {
 
 	test("a search with no match says so", () => {
 		const text = renderModelPicker(entries, { ...state, query: "zzz" }, { title: "t" }, 120, 16, style, fit).join("\n");
-		expect(text).toContain('Không có model nào khớp "zzz"');
+		expect(text).toContain('No model matches "zzz"');
 	});
 });

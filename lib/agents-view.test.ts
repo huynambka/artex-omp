@@ -77,8 +77,8 @@ describe("renderShow", () => {
 	});
 
 	test("no goal and no agents have their own messages", () => {
-		expect(renderShow(input({ goal: undefined }), style, fit).rows.join("\n")).toContain("chưa có goal");
-		expect(renderShow(input({ agents: [], transcript: [] }), style, fit).rows.join("\n")).toContain("Chưa có agent nào chạy");
+		expect(renderShow(input({ goal: undefined }), style, fit).rows.join("\n")).toContain("no goal");
+		expect(renderShow(input({ agents: [], transcript: [] }), style, fit).rows.join("\n")).toContain("No agents have run yet");
 	});
 
 	test("agent state comes from the run and its intent", () => {

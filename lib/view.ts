@@ -15,7 +15,7 @@ export function fitAnsi(text: string, width: number): string {
 /** Fullscreen view: ARTEX subagents top-left, the selected agent's transcript on the right. */
 export async function showArtex(ctx: ExtensionContext, store: GraphStore, engine: Engine): Promise<void> {
 	if (ctx.mode !== "tui") {
-		ctx.ui.notify("ARTEX: /artex show cần TUI", "warning");
+		ctx.ui.notify("ARTEX: /artex show needs the TUI", "warning");
 		return;
 	}
 	await ctx.ui.custom<undefined>(

@@ -38,9 +38,9 @@ describe("graph tools permissions", () => {
 	test("roles can only write their own kinds", () => {
 		const store = fresh();
 		const { run } = workerRun(store);
-		expect(() => submit(store, "artex-worker", { run_token: run.token, kind: "intent", content: "x" })).toThrow(/worker không được ghi node intent/);
+		expect(() => submit(store, "artex-worker", { run_token: run.token, kind: "intent", content: "x" })).toThrow(/worker may not write intent nodes/);
 		const plannerRun = store.beginRun("planner", 0);
-		expect(() => submit(store, "artex-planner", { run_token: plannerRun.token, kind: "fact", content: "x" })).toThrow(/planner không được ghi node fact/);
+		expect(() => submit(store, "artex-planner", { run_token: plannerRun.token, kind: "fact", content: "x" })).toThrow(/planner may not write fact nodes/);
 		expect(submit(store, "artex-planner", { run_token: plannerRun.token, kind: "intent", content: "next" })).toStartWith("ok: intent");
 		expect(store.listNodes({ kind: "intent", status: "pending" })).toHaveLength(1);
 	});
@@ -48,7 +48,7 @@ describe("graph tools permissions", () => {
 	test("agents can never create hints", () => {
 		const store = fresh();
 		const plannerRun = store.beginRun("planner", 0);
-		expect(() => submit(store, "artex-planner", { run_token: plannerRun.token, kind: "hint", content: "x" })).toThrow(/hint chỉ do người dùng tạo/);
+		expect(() => submit(store, "artex-planner", { run_token: plannerRun.token, kind: "hint", content: "x" })).toThrow(/hints are written by the user only/);
 		expect(store.listNodes({ kind: "hint" })).toHaveLength(0);
 	});
 
@@ -56,16 +56,16 @@ describe("graph tools permissions", () => {
 		const store = fresh();
 		const { run } = workerRun(store);
 		store.bumpGeneration();
-		expect(() => submit(store, "artex-worker", { run_token: run.token, kind: "fact", content: "late" })).toThrow("ARTEX: run không còn hiệu lực");
-		expect(() => finishIntent(store, "artex-worker", { run_token: run.token, status: "done", summary: "s" })).toThrow(/run không còn hiệu lực/);
+		expect(() => submit(store, "artex-worker", { run_token: run.token, kind: "fact", content: "late" })).toThrow("ARTEX: run is no longer valid");
+		expect(() => finishIntent(store, "artex-worker", { run_token: run.token, status: "done", summary: "s" })).toThrow(/run is no longer valid/);
 	});
 
 	test("other agents and role mismatch cannot write", () => {
 		const store = fresh();
 		const { run } = workerRun(store);
-		expect(() => submit(store, "explore", { run_token: run.token, kind: "fact", content: "x" })).toThrow(/không được ghi/);
-		expect(() => submit(store, "artex-planner", { run_token: run.token, kind: "digest", content: "x" })).toThrow(/không được ghi/);
-		expect(() => resolveGoal(store, "artex-worker", { run_token: run.token, status: "achieved", summary: "s" })).toThrow(/chỉ planner/);
+		expect(() => submit(store, "explore", { run_token: run.token, kind: "fact", content: "x" })).toThrow(/may not write/);
+		expect(() => submit(store, "artex-planner", { run_token: run.token, kind: "digest", content: "x" })).toThrow(/may not write/);
+		expect(() => resolveGoal(store, "artex-worker", { run_token: run.token, status: "achieved", summary: "s" })).toThrow(/only the planner/);
 		expect(store.getGoal()?.status).toBe("running");
 	});
 
@@ -74,7 +74,7 @@ describe("graph tools permissions", () => {
 		const { run } = workerRun(store);
 		expect(() =>
 			submit(store, "artex-worker", { run_token: run.token, kind: "fact", content: "x", derived_from: ["nope"] }),
-		).toThrow(/derived_from không hợp lệ/);
+		).toThrow(/invalid derived_from/);
 	});
 
 	test("finish and resolve update statuses; overview lists hints", () => {

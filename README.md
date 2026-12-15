@@ -17,7 +17,7 @@ Restart omp after installing.
 | Command | Effect |
 |---|---|
 | `/artex <prompt>` | Create a goal and run it (one goal at a time) |
-| `/artex web` | Print the URL of the live web view (started on first `/artex` use, random localhost port, token in the URL): exploration graph, and an Agents page with each subagent's transcript |
+| `/artex web` | Open the live web view in a browser, or print its URL when no browser can be opened. The server runs only while a goal exists (started with the goal, on `resume` or `/artex web`; stopped by `drop`), on a random localhost port with a token in the URL: exploration graph, and an Agents page with each subagent's transcript |
 | `/artex show` | Fullscreen TUI: ARTEX subagents top-left (state, duration, task), the selected agent's live transcript on the right |
 | `/artex config` | Pick worker concurrency and the planner/worker model and effort (TUI picker); see below |
 | `/artex hint <text>` | Add a user hint; the planner takes it into account next round |

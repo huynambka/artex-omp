@@ -6,6 +6,7 @@ import { runConfigCommand } from "../lib/config-command";
 import { artexCompletions } from "../lib/completions";
 import { createDispatcher } from "../lib/dispatch";
 import { createEngine, type Engine } from "../lib/engine";
+import { openUrl } from "../lib/open-url";
 import { ArtexError, type GraphStore, openStore } from "../lib/store";
 import { registerGraphTools } from "../lib/tools";
 import { TranscriptReader, transcriptDir, transcriptFile } from "../lib/transcript";
@@ -36,9 +37,10 @@ interface MainState {
 	web?: WebServer;
 }
 
-/** Start the graph web server on a random localhost port the first time /artex is used in a session. */
+/** Start the graph web server (random localhost port) while a goal exists; announce the URL once. */
 function ensureWeb(state: MainState): WebServer | undefined {
 	if (state.web) return state.web;
+	if (!state.store.getGoal()) return undefined;
 	if (!fs.existsSync(path.join(WEB_DIST, "index.html"))) {
 		state.ctx.ui.notify(`ARTEX: web UI is not built (${WEB_DIST}). Run BUN_BE_BUN=1 omp run build:web in the package directory.`, "warning");
 		return undefined;
@@ -55,8 +57,22 @@ function ensureWeb(state: MainState): WebServer | undefined {
 		},
 		onError: err => state.ctx.ui.notify(`ARTEX: web error: ${err instanceof Error ? err.message : String(err)}`, "error"),
 	});
-	state.ctx.ui.notify(`ARTEX graph: ${state.web.url}`, "info");
+	state.ctx.ui.notify(`ARTEX web: ${state.web.url} (/artex web opens it)`, "info");
 	return state.web;
+}
+
+function stopWeb(state: MainState): void {
+	state.web?.stop();
+	state.web = undefined;
+}
+
+/** `/artex web`: open the web view in a browser, or print its address when no browser can be opened. */
+async function openWeb(state: MainState): Promise<void> {
+	if (!state.store.getGoal()) throw new ArtexError("no goal; the web view runs while a goal exists. Start one with /artex <prompt>.");
+	const web = ensureWeb(state);
+	if (!web) return;
+	if (await openUrl(web.url)) state.ctx.ui.notify(`ARTEX: opened ${web.url}`, "info");
+	else state.ctx.ui.notify(`ARTEX: could not open a browser; open ${web.url}`, "warning");
 }
 
 export default function (pi: ExtensionAPI) {
@@ -121,14 +137,11 @@ export default function (pi: ExtensionAPI) {
 			const input = args.trim();
 			const [head = "", ...rest] = input.split(/\s+/);
 			const tail = input.slice(head.length).trim();
-			const isWeb = rest.length === 0 && head === "web";
-			const hadWeb = main.web !== undefined;
-			const web = ensureWeb(main);
 			try {
 				if (!input) {
 					ctx.ui.notify(USAGE, "info");
-				} else if (isWeb) {
-					if (web && hadWeb) ctx.ui.notify(`ARTEX graph: ${web.url}`, "info");
+				} else if (rest.length === 0 && head === "web") {
+					await openWeb(main);
 				} else if (rest.length === 0 && head === "show") {
 					await showArtex(ctx, main.store, main.engine);
 				} else if (rest.length === 0 && head === "stop") {
@@ -137,9 +150,11 @@ export default function (pi: ExtensionAPI) {
 				} else if (rest.length === 0 && head === "resume") {
 					main.engine.resume();
 					ctx.ui.notify("ARTEX: goal resumed.", "info");
+					ensureWeb(main);
 				} else if (rest.length === 0 && head === "drop") {
 					const goalId = main.store.getGoal()?.id;
 					await main.engine.drop();
+					stopWeb(main);
 					if (goalId) fs.rmSync(transcriptDir(ctx.cwd, goalId), { recursive: true, force: true });
 					ctx.ui.notify("ARTEX: goal and graph deleted.", "info");
 				} else if (head === "config") {
@@ -151,6 +166,7 @@ export default function (pi: ExtensionAPI) {
 				} else {
 					main.engine.start(input);
 					ctx.ui.notify("ARTEX: goal started.", "info");
+					ensureWeb(main);
 				}
 			} catch (err) {
 				if (!(err instanceof ArtexError)) throw err;

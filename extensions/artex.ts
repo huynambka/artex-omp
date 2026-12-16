@@ -7,7 +7,7 @@ import { artexCompletions } from "../lib/completions";
 import { createDispatcher, createSteerer } from "../lib/dispatch";
 import { createEngine, type Engine } from "../lib/engine";
 import { ArtexError, type GraphStore, liveOwner, openStore } from "../lib/store";
-import { goalStartedMessage, operatorMessage, registerGraphTools } from "../lib/tools";
+import { deniedTools, goalStartedMessage, operatorMessage, registerGraphTools } from "../lib/tools";
 import { PLANNER_KEY } from "../lib/agent-state";
 import { agentTranscript, TranscriptReader, transcriptDir } from "../lib/transcript";
 import { showArtex } from "../lib/view";
@@ -112,6 +112,10 @@ export default function (pi: ExtensionAPI) {
 	};
 
 	pi.on("session_start", async (_event, ctx) => {
+		// Each session sees only the ARTEX tools its role may call (the tools also check on every call).
+		const denied = new Set(deniedTools(ctx.agent));
+		const active = pi.getActiveTools();
+		if (active.some(name => denied.has(name))) await pi.setActiveTools(active.filter(name => !denied.has(name)));
 		if (ctx.agent.kind !== "main") return;
 		if (main) await main.engine.dispose();
 		main?.web?.stop();

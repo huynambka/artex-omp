@@ -6,12 +6,14 @@ import {
 	type GraphNode,
 	type GraphStore,
 	type IntentStatus,
+	MAX_INTENTS_PER_ROUND,
 	type NewEdge,
 	type NodeKind,
 	type Role,
 	type Run,
 } from "./store";
 import { downstream } from "./coldgraph";
+import { clip } from "./worker-context";
 import { TranscriptReader, transcriptFile } from "./transcript";
 import { lastMessage, matches, renderTrace, type TraceQuery, traceSteps } from "./worker-trace";
 
@@ -27,9 +29,52 @@ export function roleOf(agentName: string | undefined): Role | "other" {
 	return "other";
 }
 
-function clip(text: string, max: number): string {
-	const flat = text.replace(/\s+/g, " ").trim();
-	return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+export type CallerRole = "main" | Role | "other";
+
+export function callerRole(caller: Caller | undefined): CallerRole {
+	return caller?.kind === "main" ? "main" : roleOf(caller?.name);
+}
+
+/**
+ * Who may call each ARTEX tool, after ARTEX's PlannerTools / WorkerTools / MainAgentTools.
+ * Graph-wide reading (overview, fact listing, digests, cold blocks, worker outputs) is a planning duty:
+ * a worker gets its context in the assignment and only looks up nodes by id and other workers' traces.
+ * Other subagents (task helpers, a worker's own subagents) get no ARTEX tool.
+ * Deviation kept on purpose: the main session may also kill work (ARTEX's main agent only steers).
+ */
+export const TOOL_ACCESS: Readonly<Record<string, readonly CallerRole[]>> = {
+	artex_graph_overview: ["main", "planner"],
+	artex_graph_query: ["main", "planner"],
+	artex_graph_digest: ["main", "planner"],
+	artex_graph_expand: ["main", "planner"],
+	artex_worker_output: ["main", "planner"],
+	artex_node_detail: ["main", "planner", "worker"],
+	artex_worker_trace: ["main", "planner", "worker"],
+	artex_worker_search: ["main", "planner", "worker"],
+	artex_graph_submit: ["planner", "worker"],
+	artex_goal_resolve: ["planner"],
+	artex_intent_finish: ["worker"],
+	artex_ask_operator: ["worker"],
+	artex_work_kill: ["main", "planner"],
+	artex_work_steer: ["main", "planner"],
+	artex_operator_answer: ["main"],
+	artex_add_hint: ["main"],
+};
+
+export function mayUse(tool: string, caller: Caller | undefined): boolean {
+	return TOOL_ACCESS[tool]?.includes(callerRole(caller)) ?? false;
+}
+
+export function assertToolAccess(tool: string, caller: Caller | undefined): void {
+	if (mayUse(tool, caller)) return;
+	const role = callerRole(caller);
+	const who = role === "other" ? `agent ${caller?.name ?? "unknown"}` : `the ${role === "main" ? "main session" : role}`;
+	throw new ArtexError(`${tool} is not available to ${who}`);
+}
+
+/** ARTEX tools this caller may not use: hidden from its tool list at session start. */
+export function deniedTools(caller: Caller | undefined): string[] {
+	return Object.keys(TOOL_ACCESS).filter(tool => !mayUse(tool, caller));
 }
 
 function nodeLine(n: GraphNode, max = 500): string {
@@ -173,7 +218,7 @@ export function nodeDetail(store: GraphStore, id: string): string {
 	if (node.kind === "intent") {
 		const runs = store.runsForIntent(id).filter(r => r.role === "worker");
 		const last = runs.at(-1);
-		lines.push("", `Worker runs: ${runs.length}${last ? ` (latest ${last.agent_id ?? "?"}, ${last.status}); artex_worker_output / artex_worker_trace for its work` : ""}`);
+		lines.push("", `Worker runs: ${runs.length}${last ? ` (latest ${last.agent_id ?? "?"}, ${last.status}); artex_worker_trace for its steps` : ""}`);
 	}
 	return lines.join("\n");
 }
@@ -218,6 +263,11 @@ export function submit(
 	const goalNode = store.goalNode();
 	if (!goalNode) throw new ArtexError("no goal.");
 	if (kind === "intent") {
+		// One planner round adds at most MAX_INTENTS_PER_ROUND intents (rounds never overlap).
+		const added = store.listNodes({ kind: "intent" }).filter(n => n.author === "planner" && n.created_at >= run.started_at).length;
+		if (added >= MAX_INTENTS_PER_ROUND) {
+			throw new ArtexError(`this round already added ${added} intents (max ${MAX_INTENTS_PER_ROUND} per round); add more in a later round`);
+		}
 		// ARTEX refuses a direction that duplicates an in-flight intent (dedup that is prompt-only fails).
 		const fingerprint = normalizeDirection(content);
 		const twin = store.listNodes({ kind: "intent" }).find(n => n.status && IN_FLIGHT.has(n.status) && normalizeDirection(n.content) === fingerprint);
@@ -464,11 +514,26 @@ export function operatorMessage(question: Question, intent: GraphNode | undefine
 	].join("\n");
 }
 
+type ToolDefinition = Parameters<ExtensionAPI["registerTool"]>[0];
+
+/** Every ARTEX tool checks TOOL_ACCESS before running, whatever its tool list showed. */
+function guarded(def: ToolDefinition): ToolDefinition {
+	const run = def.execute;
+	return {
+		...def,
+		execute(id, params, signal, onUpdate, ctx) {
+			assertToolAccess(def.name, ctx.agent);
+			return run.call(def, id, params, signal, onUpdate, ctx);
+		},
+	} as ToolDefinition;
+}
+
 export function registerGraphTools(pi: ExtensionAPI, getStore: (cwd: string) => GraphStore): void {
 	const z = pi.zod;
 	const text = (out: string) => ({ content: [{ type: "text" as const, text: out }] });
+	const registerTool = (def: ToolDefinition) => pi.registerTool(guarded(def));
 
-	pi.registerTool({
+	registerTool({
 		name: "artex_graph_overview",
 		label: "ARTEX overview",
 		description: "Show the ARTEX goal, intents with status, user hints and latest digest.",
@@ -480,7 +545,7 @@ export function registerGraphTools(pi: ExtensionAPI, getStore: (cwd: string) => 
 		},
 	});
 
-	pi.registerTool({
+	registerTool({
 		name: "artex_graph_query",
 		label: "ARTEX query",
 		description:
@@ -499,7 +564,7 @@ export function registerGraphTools(pi: ExtensionAPI, getStore: (cwd: string) => 
 		},
 	});
 
-	pi.registerTool({
+	registerTool({
 		name: "artex_graph_digest",
 		label: "ARTEX digest",
 		description: "Show the latest ARTEX progress digest and node counts.",
@@ -511,11 +576,10 @@ export function registerGraphTools(pi: ExtensionAPI, getStore: (cwd: string) => 
 		},
 	});
 
-	pi.registerTool({
+	registerTool({
 		name: "artex_graph_submit",
 		label: "ARTEX submit",
-		description:
-			"Add a node to the ARTEX graph. Planner: intent or digest. Worker: fact. Requires the run_token from your assignment.",
+		description: `Add a node to the ARTEX graph. Planner: intent (at most ${MAX_INTENTS_PER_ROUND} per round) or digest. Worker: fact. Requires the run_token from your assignment.`,
 		parameters: z.object({
 			run_token: z.string(),
 			kind: z.enum(SUBMIT_KINDS),
@@ -529,7 +593,7 @@ export function registerGraphTools(pi: ExtensionAPI, getStore: (cwd: string) => 
 		},
 	});
 
-	pi.registerTool({
+	registerTool({
 		name: "artex_intent_finish",
 		label: "ARTEX finish intent",
 		description: "Worker only: mark your assigned intent done or failed with a summary. Call exactly once at the end.",
@@ -545,7 +609,7 @@ export function registerGraphTools(pi: ExtensionAPI, getStore: (cwd: string) => 
 		},
 	});
 
-	pi.registerTool({
+	registerTool({
 		name: "artex_goal_resolve",
 		label: "ARTEX resolve goal",
 		description:
@@ -563,7 +627,7 @@ export function registerGraphTools(pi: ExtensionAPI, getStore: (cwd: string) => 
 		},
 	});
 
-	pi.registerTool({
+	registerTool({
 		name: "artex_node_detail",
 		label: "ARTEX node detail",
 		description:
@@ -576,7 +640,7 @@ export function registerGraphTools(pi: ExtensionAPI, getStore: (cwd: string) => 
 		},
 	});
 
-	pi.registerTool({
+	registerTool({
 		name: "artex_graph_expand",
 		label: "ARTEX expand cold block",
 		description: "List the members of a cold block from the overview (settled intents and facts folded away). Use artex_node_detail for one member in full.",
@@ -590,7 +654,7 @@ export function registerGraphTools(pi: ExtensionAPI, getStore: (cwd: string) => 
 
 	const reader = new TranscriptReader();
 
-	pi.registerTool({
+	registerTool({
 		name: "artex_worker_output",
 		label: "ARTEX worker output",
 		description:
@@ -603,7 +667,7 @@ export function registerGraphTools(pi: ExtensionAPI, getStore: (cwd: string) => 
 		},
 	});
 
-	pi.registerTool({
+	registerTool({
 		name: "artex_worker_trace",
 		label: "ARTEX worker trace",
 		description: [
@@ -627,7 +691,7 @@ export function registerGraphTools(pi: ExtensionAPI, getStore: (cwd: string) => 
 		},
 	});
 
-	pi.registerTool({
+	registerTool({
 		name: "artex_worker_search",
 		label: "ARTEX worker search",
 		description:
@@ -640,7 +704,7 @@ export function registerGraphTools(pi: ExtensionAPI, getStore: (cwd: string) => 
 		},
 	});
 
-	pi.registerTool({
+	registerTool({
 		name: "artex_ask_operator",
 		label: "ARTEX ask operator",
 		description:
@@ -653,7 +717,7 @@ export function registerGraphTools(pi: ExtensionAPI, getStore: (cwd: string) => 
 		},
 	});
 
-	pi.registerTool({
+	registerTool({
 		name: "artex_operator_answer",
 		label: "ARTEX answer operator question",
 		description:
@@ -666,7 +730,7 @@ export function registerGraphTools(pi: ExtensionAPI, getStore: (cwd: string) => 
 		},
 	});
 
-	pi.registerTool({
+	registerTool({
 		name: "artex_add_hint",
 		label: "ARTEX add hint",
 		description:
@@ -679,7 +743,7 @@ export function registerGraphTools(pi: ExtensionAPI, getStore: (cwd: string) => 
 		},
 	});
 
-	pi.registerTool({
+	registerTool({
 		name: "artex_work_kill",
 		label: "ARTEX kill work",
 		description:
@@ -693,7 +757,7 @@ export function registerGraphTools(pi: ExtensionAPI, getStore: (cwd: string) => 
 		},
 	});
 
-	pi.registerTool({
+	registerTool({
 		name: "artex_work_steer",
 		label: "ARTEX steer work",
 		description:

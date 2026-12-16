@@ -48,6 +48,9 @@ describe("parseConfigArgs / applyChange", () => {
 		expect(() => parseConfigArgs(["workers", "0"])).toThrow(ArtexError);
 		expect(() => parseConfigArgs(["workers", "9"])).toThrow(/from 1 to 8/);
 		expect(() => parseConfigArgs(["workers", "2.5"])).toThrow(ArtexError);
+		expect(() => parseConfigArgs(["workers", "1e0"])).toThrow(ArtexError);
+		expect(() => parseConfigArgs(["workers", "abc"])).toThrow(ArtexError);
+		expect(parseConfigArgs(["workers", "8"])).toEqual({ kind: "workers", value: 8 });
 	});
 
 	test("model and effort per role, with default to reset", () => {

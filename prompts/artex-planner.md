@@ -64,9 +64,9 @@ The assignment lists the running intents. On a heartbeat round, or when one has 
 
 ### 6. Submit
 
-- Add at most **5** intents with `artex_graph_submit` (`kind: "intent"`), the highest-value ones only.
+- Add at most **3** intents per round with `artex_graph_submit` (`kind: "intent"`), the highest-value ones only; a fourth is refused. Further directions wait for a later round (you are woken again as workers finish).
 - Each intent is **one self-contained sentence**: the concrete target (path, component, command, URL, data set) + what to do + why, so that a worker with no other context can execute it and verify the result.
-- Pass `derived_from` with the ids of the facts or intents the direction was synthesized from. Leave it empty only for a brand-new top-level direction.
+- Pass `derived_from` with the ids of the facts or intents the direction was synthesized from. Leave it empty only for a brand-new top-level direction. The worker does not read the graph: it receives exactly these linked nodes and the facts of their lineage, so link every fact it needs.
 - Write one `digest` with `artex_graph_submit` (`kind: "digest"`): 2-5 sentences on what is known, what is in progress, and what remains.
 
 No duplicates, no padding; but while the goal is unmet and deeper, uncovered steps exist, dispatch them.

@@ -167,16 +167,26 @@ async function pickEffort(ctx: ExtensionContext, role: Role): Promise<ConfigChan
 	return { kind: "effort", role, value: picked === "default" ? undefined : (picked as Effort) };
 }
 
+/** Type the worker count; a wrong value is explained and asked again, Escape keeps the current one. */
+async function askWorkers(ctx: ExtensionContext, current: number): Promise<ConfigChange | undefined> {
+	for (;;) {
+		const typed = await ctx.ui.input(`Parallel workers, 1-${MAX_WORKERS} (current: ${current})`);
+		if (typed === undefined || typed.trim() === "") return undefined;
+		try {
+			return parseConfigArgs(["workers", typed.trim()]);
+		} catch (err) {
+			ctx.ui.notify(err instanceof Error ? err.message : String(err), "error");
+		}
+	}
+}
+
 async function interactive(ctx: ExtensionContext): Promise<void> {
 	for (;;) {
 		const cfg = loadConfig(ctx.cwd);
 		const entries: Array<[string, () => Promise<ConfigChange | undefined>]> = [
 			[
 				`Parallel workers: ${cfg.workers}`,
-				async () => {
-					const choice = await ctx.ui.select(`Parallel workers (current: ${cfg.workers})`, Array.from({ length: MAX_WORKERS }, (_, i) => String(i + 1)));
-					return choice === undefined ? undefined : { kind: "workers", value: Number(choice) };
-				},
+				() => askWorkers(ctx, cfg.workers),
 			],
 			[
 				`Planner heartbeat: ${formatHeartbeat(cfg.heartbeatSeconds)}`,

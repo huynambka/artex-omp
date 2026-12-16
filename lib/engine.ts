@@ -1,5 +1,6 @@
 import { maintainCold } from "./coldgraph";
-import { ArtexError, type Command, type GraphNode, type GraphStore, type Question, type Role } from "./store";
+import { ArtexError, type Command, type GraphNode, type GraphStore, MAX_INTENTS_PER_ROUND, type Question, type Role } from "./store";
+import { workerContext } from "./worker-context";
 
 export interface DispatchRequest {
 	role: Role;
@@ -42,7 +43,7 @@ export interface Engine {
 	dispose(): Promise<void>;
 }
 
-export const LIMITS = { maxIntentsPerRound: 5, maxPlannerRounds: 60, stopWaitMs: 15_000 } as const;
+export const LIMITS = { maxPlannerRounds: 60, stopWaitMs: 15_000 } as const;
 
 export interface EngineSettings {
 	/** Workers running at the same time; read whenever a worker slot frees up. */
@@ -333,7 +334,7 @@ class GoalEngine implements Engine {
 			heartbeat
 				? "This is a heartbeat round: review the running intents (artex_worker_trace), artex_work_steer the stalled or off-track ones, artex_work_kill the ones whose whole direction is wrong; then judge the goal."
 				: "",
-			`Read the graph, then add up to ${LIMITS.maxIntentsPerRound} intents, resolve the goal, or add nothing when pending and running intents already cover every direction.`,
+			`Read the graph, then add at most ${MAX_INTENTS_PER_ROUND} intents (the most valuable next directions; more in later rounds), resolve the goal, or add nothing when pending and running intents already cover every direction.`,
 		]
 			.filter(Boolean)
 			.join("\n");
@@ -362,7 +363,13 @@ class GoalEngine implements Engine {
 		const slot: WorkerSlot = { intentId: intent.id, agentId: id, controller: new AbortController() };
 		launch.workers.set(intent.id, slot);
 		const run = this.#store.beginRun("worker", launch.generation, intent.id, id);
-		const assignment = [`run_token: ${run.token}`, `Intent ${intent.id}: ${intent.content}`, `Goal: ${goal.prompt}`].join("\n");
+		const assignment = [
+			`run_token: ${run.token}`,
+			`Intent ${intent.id} (your only job this time: do just this one, produce facts, stop when done): ${intent.content}`,
+			`Goal: ${goal.prompt}`,
+			"",
+			workerContext(this.#store, intent.id),
+		].join("\n");
 		const work = this.#run(launch, {
 			role: "worker",
 			goalId: run.goal_id,

@@ -84,8 +84,8 @@ const RESET = new Set(["default", "reset", "inherit", "none"]);
 export function parseConfigArgs(args: string[]): ConfigChange {
 	const [first, second, third, ...rest] = args;
 	if (first === "workers" && second !== undefined && third === undefined) {
-		const n = Number(second);
-		if (!Number.isInteger(n) || n < 1 || n > MAX_WORKERS) throw new ArtexError(`workers must be an integer from 1 to ${MAX_WORKERS}.`);
+		const n = /^\d+$/.test(second) ? Number(second) : Number.NaN;
+		if (!(n >= 1 && n <= MAX_WORKERS)) throw new ArtexError(`workers must be an integer from 1 to ${MAX_WORKERS}.`);
 		return { kind: "workers", value: n };
 	}
 	if (first === "heartbeat" && second !== undefined && third === undefined) {

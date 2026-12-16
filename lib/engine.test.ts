@@ -95,7 +95,7 @@ function gate() {
 
 const planner = (req: DispatchRequest) => req.role === "planner";
 const roundOf = (req: DispatchRequest) => Number(/Round (\d+)/.exec(req.assignment)?.[1]);
-const intentOf = (req: DispatchRequest) => /Intent ([0-9a-f-]+):/.exec(req.assignment)?.[1] as string;
+const intentOf = (req: DispatchRequest) => /^Intent ([0-9a-f-]{36})/m.exec(req.assignment)?.[1] as string;
 const add = (s: GraphStore, req: DispatchRequest, ...contents: string[]) => {
 	for (const content of contents) submit(s, "artex-planner", { run_token: req.runToken, kind: "intent", content });
 };
@@ -128,6 +128,10 @@ describe("engine", () => {
 		// The worker's final reply is kept for artex_worker_output.
 		expect(store.listRuns().filter(r => r.role === "worker").map(r => r.output)).toEqual(["final words", "final words"]);
 		expect(notes.some(n => n.includes("goal achieved"))).toBe(true);
+		// Workers get their graph context in the assignment (they cannot read the whole graph).
+		const work = calls.find(c => !planner(c))!.assignment;
+		expect(work).toContain("User hints (instructions from the user; follow them):");
+		expect(work).toContain("Nodes the planner linked to your intent:");
 	});
 
 	test("refuses a second goal", async () => {
@@ -436,7 +440,7 @@ describe("engine", () => {
 	});
 
 	test("the configured worker count caps workers at once, re-read when a slot frees", async () => {
-		const settings = { workers: 3, heartbeatSeconds: 600 };
+		const settings = { workers: 2, heartbeatSeconds: 600 };
 		const gates: Array<() => void> = [];
 		let running = 0;
 		let peakBefore = 0;
@@ -444,7 +448,9 @@ describe("engine", () => {
 		let lowered = false;
 		const { store, engine, until } = setup(async (req, s) => {
 			if (planner(req)) {
-				if (roundOf(req) === 1) add(s, req, "a", "b", "c", "d", "e");
+				// At most three intents per round: the rest come in round 2.
+				if (roundOf(req) === 1) add(s, req, "a", "b", "c");
+				else if (roundOf(req) === 2) add(s, req, "d", "e");
 				else if (done(s) === 5) achieve(s, req, "ok");
 				return OK;
 			}
@@ -461,7 +467,7 @@ describe("engine", () => {
 			return OK;
 		}, settings);
 		engine.start("g");
-		await until(() => gates.length === 3);
+		await until(() => gates.length === 2);
 		settings.workers = 1;
 		lowered = true;
 		while (store.getGoal()?.status === "running") {
@@ -470,9 +476,10 @@ describe("engine", () => {
 		}
 		expect(store.getGoal()?.status).toBe("achieved");
 		expect(done(store)).toBe(5);
-		expect(peakBefore).toBe(3);
-		// The three already running finish; new ones start one at a time.
-		expect(peakAfter).toBeLessThanOrEqual(3);
+		// Three pending, two slots: the third waited.
+		expect(peakBefore).toBe(2);
+		// After lowering to one, nothing new starts until both running ones finished, then one at a time.
+		expect(peakAfter).toBe(1);
 		expect(running).toBe(0);
 	});
 

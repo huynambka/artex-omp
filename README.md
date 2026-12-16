@@ -19,7 +19,7 @@ Restart omp after installing.
 | `/artex <prompt>` | Create a goal and run it (one goal at a time). The main agent is told the goal, checks that ARTEX started and confirms in a sentence or two |
 | `/artex web` | Print the URL of the live web view. The server runs only while a goal exists (started with the goal, on `resume` or `/artex web`; stopped by `drop`), on a random localhost port with a token in the URL: exploration graph, and an Agents page (running agents on top, the planner as one agent with all its rounds, each worker with its intent and transcript) |
 | `/artex show` | Fullscreen TUI with two tabs (`Tab` or `1`/`2`). **Agents**: running agents first, then finished ones, newest first; the planner is one agent whose transcript joins all its rounds (as in ARTEX), each round headed by its time and what woke it; the selected agent's live transcript on the right. **Graph**: the exploration graph drawn with box characters, laid out left to right like the web view; scroll with arrows/`hjkl`, `H`/`L` and PgUp/PgDn by page, `g` back to the top-left |
-| `/artex config` | Pick worker concurrency and the planner/worker model and effort (TUI picker); see below |
+| `/artex config` | Set worker concurrency (typed number), planner heartbeat, and the planner/worker model and effort (TUI picker); see below |
 | `/artex hint <text>` | Add a user hint; the planner takes it into account next round |
 | `/artex stop` / `/artex resume` | Stop all agents (graph kept) / continue |
 | `/artex drop` | Stop and delete the goal and its graph |
@@ -47,6 +47,8 @@ Like ARTEX, the engine is event-driven and the planner works alongside the worke
 
 - The planner runs when the goal starts or resumes, when workers finish (bursts within 800 ms become one round), when you add a hint, and on a heartbeat when nothing else woke it for the configured time. It never runs twice at once.
 - Pending intents go to free worker slots as soon as they exist, also while the planner is still planning.
+- A planner round adds at most 3 intents; `artex_graph_submit` refuses a fourth. Further directions come in later rounds.
+- Workers do not read the graph as a whole (as in ARTEX). Their assignment carries the context instead: the user's hints, the nodes the planner linked to the intent with `derived_from` (up to 16), and the facts of its lineage (earlier runs of the intent, the intents it derives from and what they yielded; up to 12, shortened to 300 characters, the rest counted). With no lineage, the 5 latest facts. A worker looks up more only by id: `artex_node_detail`, `artex_worker_trace`, `artex_worker_search`.
 - The goal belongs to the omp process that started or resumed it; that process renews a lease every second. Another omp opened in the same project leaves a goal whose owner is alive alone and refuses `stop`/`resume`/`drop` for it. The goal becomes `interrupted` only when its owner exits or stops renewing for 30 s, seen at the next omp start.
 - When the planner resolves the goal, running workers are stopped. When a round ends with nothing pending, nothing running and no verdict, the goal is blocked. After 60 planner rounds the goal stops (`/artex resume` continues).
 - `achieved` must cite `evidence_ids`: facts of the goal, at least one an observed worker fact (not an engine note or a `Confidence: inferred` fact), as ARTEX's `prove_goal` requires evidence.
@@ -55,7 +57,21 @@ Like ARTEX, the engine is event-driven and the planner works alongside the worke
 
 Graph reading tools: `artex_graph_overview`, `artex_graph_query` (newest first, 20 per page, filter by kind/status/`q`, next page with `before`), `artex_node_detail` (one node in full with its lineage, as ARTEX's `node_detail`/`get_intent_context`), `artex_graph_expand` (a cold block's members, as `expand_digest`).
 
-Tools for following and steering workers (the main session, the planner and workers can all read; only the planner and the main session can kill or steer):
+Who may use which tool, after ARTEX's `PlannerTools` / `WorkerTools` / `MainAgentTools`. Each session only sees its own tools, and every call is checked again:
+
+| Tool | Main session | Planner | Worker |
+|---|---|---|---|
+| `artex_graph_overview`, `artex_graph_query`, `artex_graph_digest`, `artex_graph_expand`, `artex_worker_output` | ✓ | ✓ | |
+| `artex_node_detail`, `artex_worker_trace`, `artex_worker_search` | ✓ | ✓ | ✓ |
+| `artex_graph_submit` | | intent, digest | fact |
+| `artex_goal_resolve` | | ✓ | |
+| `artex_intent_finish`, `artex_ask_operator` | | | ✓ |
+| `artex_work_kill`, `artex_work_steer` | ✓ | ✓ | |
+| `artex_operator_answer`, `artex_add_hint` | ✓ | | |
+
+Other subagents (omp task helpers, subagents a worker starts) get no ARTEX tool. One deviation from ARTEX: its main agent can only steer work; here the main session can also kill it.
+
+Tools for following and steering workers:
 
 | Tool | Does |
 |---|---|

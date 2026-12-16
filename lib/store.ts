@@ -23,6 +23,9 @@ export interface Goal {
 	owner_seen_at: number | null;
 }
 
+/** Intents one planner round may add (enforced by artex_graph_submit). */
+export const MAX_INTENTS_PER_ROUND = 3;
+
 /** A running goal whose owner has not renewed for this long is treated as orphaned. */
 export const OWNER_LEASE_MS = 30_000;
 

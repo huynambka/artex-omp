@@ -2,8 +2,25 @@ import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { type GraphStore, openStore } from "./store";
-import { addHint, answerOperator, askOperator, finishIntent, nodeDetail, operatorMessage, overview, query, resolveGoal, submit } from "./tools";
+import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+import { type GraphStore, MAX_INTENTS_PER_ROUND, openStore } from "./store";
+import {
+	addHint,
+	answerOperator,
+	askOperator,
+	deniedTools,
+	finishIntent,
+	mayUse,
+	nodeDetail,
+	operatorMessage,
+	overview,
+	query,
+	registerGraphTools,
+	resolveGoal,
+	submit,
+	TOOL_ACCESS,
+} from "./tools";
+import { WORKER_CONTEXT, workerContext } from "./worker-context";
 
 const opened: Array<{ dir: string; store: GraphStore }> = [];
 function fresh(): GraphStore {
@@ -103,7 +120,7 @@ describe("graph tools permissions", () => {
 describe("duplicate intents (refused server-side, like ARTEX add_intent)", () => {
 	test("an intent equal to an in-flight one is refused; finished or different ones are not", () => {
 		const store = fresh();
-		const run = store.beginRun("planner", 0);
+		let run = store.beginRun("planner", 0);
 		const add = (content: string) => submit(store, "artex-planner", { run_token: run.token, kind: "intent", content });
 		add("Count the Go files in ARTEX/agent");
 		expect(() => add("  count the go files   in ARTEX/agent. ")).toThrow(/duplicate of in-flight intent .* \[pending\]/);
@@ -112,7 +129,143 @@ describe("duplicate intents (refused server-side, like ARTEX add_intent)", () =>
 		expect(add("Read chapter 2")).toStartWith("ok: intent");
 		const first = store.listNodes({ kind: "intent" })[0]!;
 		store.setIntentStatus(first.id, "done");
+		store.endRun(run.token);
+		run = store.beginRun("planner", 0);
 		expect(add("Count the Go files in ARTEX/agent")).toStartWith("ok: intent");
+	});
+});
+
+describe(`a planner round adds at most ${MAX_INTENTS_PER_ROUND} intents`, () => {
+	test("the fourth intent of a round is refused; the next round may add again; digests are not counted", () => {
+		const store = fresh();
+		let run = store.beginRun("planner", 0);
+		const add = (content: string) => submit(store, "artex-planner", { run_token: run.token, kind: "intent", content });
+		expect(MAX_INTENTS_PER_ROUND).toBe(3);
+		add("direction one");
+		add("direction two");
+		expect(submit(store, "artex-planner", { run_token: run.token, kind: "digest", content: "so far" })).toStartWith("ok: digest");
+		add("direction three");
+		expect(() => add("direction four")).toThrow(/already added 3 intents \(max 3 per round\)/);
+		expect(store.listNodes({ kind: "intent" })).toHaveLength(3);
+		store.endRun(run.token);
+		run = store.beginRun("planner", 0);
+		expect(add("direction four")).toStartWith("ok: intent");
+	});
+});
+
+describe("tool rules follow ARTEX PlannerTools / WorkerTools / MainAgentTools", () => {
+	const main = { kind: "main", name: "main" };
+	const planner = { kind: "sub", name: "artex-planner" };
+	const worker = { kind: "sub", name: "artex-worker" };
+	const helper = { kind: "sub", name: "task" };
+	const ALL = Object.keys(TOOL_ACCESS).sort();
+	const allowed = (caller: { kind: string; name: string }) => ALL.filter(t => mayUse(t, caller));
+
+	test("each role gets exactly its set", () => {
+		expect(allowed(worker)).toEqual(
+			["artex_ask_operator", "artex_graph_submit", "artex_intent_finish", "artex_node_detail", "artex_worker_search", "artex_worker_trace"].sort(),
+		);
+		expect(allowed(planner)).toEqual(
+			[
+				"artex_goal_resolve",
+				"artex_graph_digest",
+				"artex_graph_expand",
+				"artex_graph_overview",
+				"artex_graph_query",
+				"artex_graph_submit",
+				"artex_node_detail",
+				"artex_work_kill",
+				"artex_work_steer",
+				"artex_worker_output",
+				"artex_worker_search",
+				"artex_worker_trace",
+			].sort(),
+		);
+		expect(allowed(main)).toEqual(
+			[
+				"artex_add_hint",
+				"artex_graph_digest",
+				"artex_graph_expand",
+				"artex_graph_overview",
+				"artex_graph_query",
+				"artex_node_detail",
+				"artex_operator_answer",
+				"artex_work_kill",
+				"artex_work_steer",
+				"artex_worker_output",
+				"artex_worker_search",
+				"artex_worker_trace",
+			].sort(),
+		);
+		expect(allowed(helper)).toEqual([]);
+		expect(deniedTools(worker).sort()).toEqual(ALL.filter(t => !allowed(worker).includes(t)));
+	});
+
+	function registered(store: GraphStore) {
+		const defs = new Map<string, { execute: (...args: unknown[]) => unknown }>();
+		// Any zod call chains to itself: the schemas are not exercised here.
+		const chain: unknown = new Proxy(() => {}, { get: () => chain, apply: () => chain });
+		const pi = { zod: chain, registerTool: (def: { name: string; execute: (...args: unknown[]) => unknown }) => defs.set(def.name, def) };
+		registerGraphTools(pi as unknown as ExtensionAPI, () => store);
+		const call = (tool: string, agent: object, params: object = {}) => defs.get(tool)!.execute("call", params, undefined, undefined, { cwd: "/tmp", agent });
+		return { defs, call };
+	}
+
+	test("every registered tool has a rule, and calls are checked whatever the tool list showed", async () => {
+		const store = fresh();
+		const { defs, call } = registered(store);
+		expect([...defs.keys()].sort()).toEqual(ALL);
+		for (const tool of ["artex_graph_overview", "artex_graph_query", "artex_graph_digest", "artex_worker_output"]) {
+			expect(() => call(tool, worker, { intent_id: "x" })).toThrow(`${tool} is not available to the worker`);
+		}
+		expect(() => call("artex_graph_expand", worker, { block_id: "x" })).toThrow("artex_graph_expand is not available to the worker");
+		expect(() => call("artex_graph_overview", helper)).toThrow("is not available to agent task");
+		expect(() => call("artex_add_hint", planner, { text: "x" })).toThrow("is not available to the planner");
+		expect(() => call("artex_graph_submit", main, { run_token: "x", kind: "fact", content: "x" })).toThrow("is not available to the main session");
+		// Allowed calls reach the tool itself.
+		expect(((await call("artex_graph_overview", planner)) as { content: Array<{ text: string }> }).content[0]!.text).toContain("Goal [running]");
+		const goalNode = store.goalNode()!;
+		expect(((await call("artex_node_detail", worker, { id: goalNode.id })) as { content: Array<{ text: string }> }).content[0]!.text).toContain(goalNode.id);
+	});
+});
+
+describe("worker launch context (ARTEX worker intent projection)", () => {
+	test("hints, the linked nodes, and the facts of the intent's lineage; not the rest of the graph", () => {
+		const store = fresh();
+		store.addNode({ kind: "hint", author: "user", content: "prefer the CLI" });
+		const root = store.addNode({ kind: "intent", author: "planner", status: "done", content: "map the repo" });
+		const rootFact = store.addNode({ kind: "fact", author: "worker", content: "repo has lib/ and web/" }, [{ from: root.id, to: "$self", kind: "yields" }]);
+		const unrelated = store.addNode({ kind: "fact", author: "worker", content: "UNRELATED fact" });
+		const linked = store.addNode({ kind: "fact", author: "worker", content: "lib/store.ts holds the schema" }, [{ from: "$self", to: root.id, kind: "derived_from" }]);
+		const intent = store.addNode({ kind: "intent", author: "planner", status: "pending", content: "read the schema" }, [
+			{ from: "$self", to: linked.id, kind: "derived_from" },
+		]);
+		const earlier = store.addNode({ kind: "fact", author: "worker", content: "half read before resume" }, [{ from: intent.id, to: "$self", kind: "yields" }]);
+		const ctx = workerContext(store, intent.id);
+		expect(ctx).toContain("- prefer the CLI");
+		expect(ctx).toMatch(new RegExp(`linked to your intent:\\n- fact ${linked.id}: lib/store.ts holds the schema`));
+		expect(ctx).toContain(`fact ${earlier.id}: half read before resume`);
+		expect(ctx).toContain(`fact ${rootFact.id}: repo has lib/ and web/`);
+		expect(ctx.indexOf(earlier.id)).toBeLessThan(ctx.indexOf(rootFact.id));
+		expect(ctx).not.toContain(unrelated.id);
+		expect(ctx).toContain("artex_node_detail(id)");
+	});
+
+	test("bounded: long content is shortened, extra facts are counted; no lineage falls back to the latest facts", () => {
+		const store = fresh();
+		const parent = store.addNode({ kind: "intent", author: "planner", status: "done", content: "parent" });
+		for (let i = 0; i < WORKER_CONTEXT.facts + 3; i++) {
+			store.addNode({ kind: "fact", author: "worker", content: `fact ${i} ${"x".repeat(400)}` }, [{ from: parent.id, to: "$self", kind: "yields" }]);
+		}
+		const child = store.addNode({ kind: "intent", author: "planner", status: "pending", content: "child" }, [{ from: "$self", to: parent.id, kind: "derived_from" }]);
+		const ctx = workerContext(store, child.id);
+		expect(ctx).toContain("- (3 more not shown)");
+		expect(ctx).not.toContain("x".repeat(WORKER_CONTEXT.clip));
+		const orphan = store.addNode({ kind: "intent", author: "planner", status: "pending", content: "fresh direction" });
+		const fallback = workerContext(store, orphan.id);
+		expect(fallback).toContain(`Latest facts of the goal:`);
+		expect(fallback.match(/^- fact /gm)).toHaveLength(WORKER_CONTEXT.fallbackFacts);
+		expect(fallback).toContain("User hints (instructions from the user; follow them):\n- (none)");
 	});
 });
 

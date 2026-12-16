@@ -45,7 +45,6 @@ export function toFlow(snapshot: Snapshot): { nodes: FlowNode[]; edges: Edge[] }
 			data: { node: n, live: live.has(n.id) },
 			sourcePosition: Position.Right,
 			targetPosition: Position.Left,
-			draggable: false,
 			connectable: false,
 		})),
 		edges: edges.map(e => {

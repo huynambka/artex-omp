@@ -5,6 +5,7 @@ import {
 	Handle,
 	MiniMap,
 	type NodeProps,
+	type OnNodesChange,
 	Panel,
 	Position,
 	ReactFlow,
@@ -12,7 +13,7 @@ import {
 	useReactFlow,
 } from "@xyflow/react";
 import { Bot, Compass, FlaskConical, Layers, Lightbulb, type LucideIcon, Target } from "lucide-react";
-import { memo, useCallback, useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { AgentView } from "../../lib/engine";
 import type { GraphNode, Snapshot } from "../../lib/store";
 import type { WebPayload } from "../../lib/web";
@@ -156,13 +157,44 @@ function Legend() {
 	);
 }
 
-function Canvas({ snapshot, selectedId, onSelect, dark }: { snapshot: Snapshot; selectedId?: string; onSelect: (id?: string) => void; dark: boolean }) {
+function Canvas({
+	snapshot,
+	selectedId,
+	onSelect,
+	dark,
+	follow,
+	onUserMove,
+}: {
+	snapshot: Snapshot;
+	selectedId?: string;
+	onSelect: (id?: string) => void;
+	dark: boolean;
+	/** Re-fit when the graph grows; off once the user pans, zooms or drags. */
+	follow: boolean;
+	onUserMove: () => void;
+}) {
 	const { nodes, edges } = useMemo(() => toFlow(snapshot), [snapshot]);
-	const shown = useMemo(() => nodes.map(n => ({ ...n, selected: n.id === selectedId })), [nodes, selectedId]);
+	// Positions the user dragged nodes to; they survive live updates (until reload).
+	const [moved, setMoved] = useState<ReadonlyMap<string, { x: number; y: number }>>(new Map());
+	const shown = useMemo(
+		() => nodes.map(n => ({ ...n, position: moved.get(n.id) ?? n.position, selected: n.id === selectedId })),
+		[nodes, moved, selectedId],
+	);
+	const onNodesChange = useCallback<OnNodesChange<FlowNode>>(changes => {
+		const moves = changes.getByType("position").filter(c => c.position);
+		if (moves.length === 0) return;
+		setMoved(prev => {
+			const next = new Map(prev);
+			for (const c of moves) if (c.position) next.set(c.id, c.position);
+			return next;
+		});
+	}, []);
 	const flow = useReactFlow();
 	const count = nodes.length;
+	const followRef = useRef(follow);
+	followRef.current = follow;
 	useEffect(() => {
-		if (count > 0) void flow.fitView(FIT);
+		if (count > 0 && followRef.current) void flow.fitView(FIT);
 	}, [count, flow]);
 	return (
 		<ReactFlow
@@ -170,7 +202,12 @@ function Canvas({ snapshot, selectedId, onSelect, dark }: { snapshot: Snapshot; 
 			edges={edges}
 			nodeTypes={nodeTypes}
 			forceColorMode={dark ? "dark" : "light"}
-			nodesDraggable={false}
+			onNodesChange={onNodesChange}
+			onNodeDragStart={onUserMove}
+			// `event` is null for programmatic moves such as fitView.
+			onMoveStart={event => {
+				if (event) onUserMove();
+			}}
 			nodesConnectable={false}
 			elementsSelectable
 			onNodeClick={(_, node) => onSelect(node.id)}
@@ -397,6 +434,7 @@ function Page() {
 	const { load, connection, retry } = useArtexState();
 	const route = useRoute();
 	const [selectedId, setSelectedId] = useState<string>();
+	const [follow, setFollow] = useState(true);
 	const [dark, toggleDark] = useDarkMode();
 	const flow = useReactFlow();
 	const snapshot = load.state === "ready" ? load.payload.snapshot : null;
@@ -437,7 +475,15 @@ function Page() {
 		body = (
 			<div className="body">
 				<div className="canvas">
-					<Canvas snapshot={snapshot} selectedId={selectedId} onSelect={setSelectedId} dark={dark} />
+					<Canvas
+						key={snapshot.goal.id}
+						snapshot={snapshot}
+						selectedId={selectedId}
+						onSelect={setSelectedId}
+						dark={dark}
+						follow={follow}
+						onUserMove={() => setFollow(false)}
+					/>
 				</div>
 				<NodeList snapshot={snapshot} selectedId={selectedId} onSelect={setSelectedId} />
 				<aside className="side" aria-label="Details">
@@ -489,7 +535,15 @@ function Page() {
 							</span>
 						)}
 						{snapshot && route.page === "graph" && (
-							<button type="button" className="btn fit-btn" onClick={() => void flow.fitView(FIT)}>
+							<button
+								type="button"
+								className="btn fit-btn"
+								title="Fit the graph and keep fitting as it grows"
+								onClick={() => {
+									setFollow(true);
+									void flow.fitView(FIT);
+								}}
+							>
 								Fit view
 							</button>
 						)}

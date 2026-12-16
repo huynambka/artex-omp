@@ -6,7 +6,7 @@ import { runConfigCommand } from "../lib/config-command";
 import { artexCompletions } from "../lib/completions";
 import { createDispatcher, createSteerer } from "../lib/dispatch";
 import { createEngine, type Engine } from "../lib/engine";
-import { ArtexError, type GraphStore, openStore } from "../lib/store";
+import { ArtexError, type GraphStore, liveOwner, openStore } from "../lib/store";
 import { goalStartedMessage, operatorMessage, registerGraphTools } from "../lib/tools";
 import { PLANNER_KEY } from "../lib/agent-state";
 import { agentTranscript, TranscriptReader, transcriptDir } from "../lib/transcript";
@@ -18,6 +18,24 @@ const WEB_DIST = path.join(import.meta.dir, "..", "web", "dist");
 
 const USAGE = "ARTEX: usage: /artex <prompt> | show | web | config | hint <text> | stop | resume | drop";
 const dbPath = (cwd: string) => path.join(cwd, ".omp", "artex", "graph.sqlite");
+
+/** Another live process (never this one: a session restart here has already disposed its engine). */
+function otherProcessAlive(pid: number): boolean {
+	if (pid === process.pid) return false;
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (err) {
+		return (err as NodeJS.ErrnoException).code === "EPERM";
+	}
+}
+
+/** Refuse controls that would disturb a goal another omp process is running in this project. */
+function assertOwned(store: GraphStore): void {
+	const goal = store.getGoal();
+	const pid = goal && liveOwner(goal, otherProcessAlive);
+	if (pid !== undefined) throw new ArtexError(`the goal is running in another omp process (pid ${pid}); control it from there.`);
+}
 
 // Tool-side connections, shared by every session in this thread (main and in-process subagents).
 const toolStores = new Map<string, GraphStore>();
@@ -123,8 +141,12 @@ export default function (pi: ExtensionAPI) {
 			),
 		};
 		main = state;
-		if (store.recoverInterrupted()) {
+		if (store.recoverInterrupted(otherProcessAlive)) {
 			ctx.ui.notify("ARTEX: the goal was interrupted; use /artex resume to continue or /artex drop to delete it.", "warning");
+		} else {
+			const goal = store.getGoal();
+			const owner = goal && liveOwner(goal, otherProcessAlive);
+			if (owner !== undefined) ctx.ui.notify(`ARTEX: a goal is running in another omp process (pid ${owner}) for this project.`, "info");
 		}
 		refreshStatus();
 	});
@@ -159,13 +181,16 @@ export default function (pi: ExtensionAPI) {
 				} else if (rest.length === 0 && head === "show") {
 					await showArtex(ctx, main.store, main.engine);
 				} else if (rest.length === 0 && head === "stop") {
+					assertOwned(main.store);
 					await main.engine.stop();
 					ctx.ui.notify("ARTEX: stopped; use /artex resume to continue.", "info");
 				} else if (rest.length === 0 && head === "resume") {
+					assertOwned(main.store);
 					main.engine.resume();
 					ctx.ui.notify("ARTEX: goal resumed.", "info");
 					ensureWeb(main);
 				} else if (rest.length === 0 && head === "drop") {
+					assertOwned(main.store);
 					const goalId = main.store.getGoal()?.id;
 					await main.engine.drop();
 					stopWeb(main);

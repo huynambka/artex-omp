@@ -3,7 +3,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { ArtexError, openStore } from "./store";
+import { ArtexError, liveOwner, OWNER_LEASE_MS, openStore } from "./store";
 
 const dirs: string[] = [];
 function tmpDb(): string {
@@ -55,6 +55,19 @@ describe("GraphStore", () => {
 		expect(s.getNode(intent.id)?.status).toBe("interrupted");
 		expect(s.activeRun(run.token)).toBeUndefined();
 		expect(s.recoverInterrupted()).toBe(false);
+		s.close();
+	});
+
+	test("recoverInterrupted leaves a goal another live process owns, takes it once the lease lapses", () => {
+		const s = openStore(tmpDb());
+		const goal = s.createGoal("g");
+		expect(goal.owner_pid).toBe(process.pid);
+		expect(s.recoverInterrupted(() => true)).toBe(false);
+		expect(s.getGoal()?.status).toBe("running");
+		expect(liveOwner(s.getGoal()!, () => true)).toBe(process.pid);
+		expect(liveOwner(s.getGoal()!, () => true, Date.now() + OWNER_LEASE_MS)).toBeUndefined();
+		expect(s.recoverInterrupted(() => false)).toBe(true);
+		expect(s.getGoal()?.status).toBe("interrupted");
 		s.close();
 	});
 

@@ -18,6 +18,19 @@ export interface Goal {
 	summary: string | null;
 	created_at: number;
 	updated_at: number;
+	/** The omp process running the goal, and when it last renewed its lease (see OWNER_LEASE_MS). */
+	owner_pid: number | null;
+	owner_seen_at: number | null;
+}
+
+/** A running goal whose owner has not renewed for this long is treated as orphaned. */
+export const OWNER_LEASE_MS = 30_000;
+
+/** The pid of another live process that owns this running goal, if any. */
+export function liveOwner(goal: Goal, alive: (pid: number) => boolean, now = Date.now()): number | undefined {
+	if (goal.status !== "running" || goal.owner_pid === null || goal.owner_seen_at === null) return undefined;
+	if (now - goal.owner_seen_at >= OWNER_LEASE_MS) return undefined;
+	return alive(goal.owner_pid) ? goal.owner_pid : undefined;
 }
 
 export interface GraphNode {
@@ -121,7 +134,8 @@ export class ArtexError extends Error {
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS goals(id TEXT PRIMARY KEY, prompt TEXT NOT NULL,
   status TEXT NOT NULL CHECK(status IN ('running','stopped','interrupted','achieved','blocked')),
-  generation INTEGER NOT NULL DEFAULT 0, summary TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+  generation INTEGER NOT NULL DEFAULT 0, summary TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+  owner_pid INTEGER, owner_seen_at INTEGER);
 CREATE UNIQUE INDEX IF NOT EXISTS goals_single ON goals((1));
 CREATE TABLE IF NOT EXISTS nodes(id TEXT PRIMARY KEY, goal_id TEXT NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
   kind TEXT NOT NULL CHECK(kind IN ('goal','intent','fact','hint','digest')),
@@ -180,10 +194,14 @@ export class GraphStore {
 				summary: null,
 				created_at: now,
 				updated_at: now,
+				owner_pid: process.pid,
+				owner_seen_at: now,
 			};
 			this.#db
-				.query("INSERT INTO goals(id,prompt,status,generation,summary,created_at,updated_at) VALUES (?,?,?,?,?,?,?)")
-				.run(goal.id, goal.prompt, goal.status, goal.generation, goal.summary, goal.created_at, goal.updated_at);
+				.query(
+					"INSERT INTO goals(id,prompt,status,generation,summary,created_at,updated_at,owner_pid,owner_seen_at) VALUES (?,?,?,?,?,?,?,?,?)",
+				)
+				.run(goal.id, goal.prompt, goal.status, goal.generation, goal.summary, goal.created_at, goal.updated_at, goal.owner_pid, goal.owner_seen_at);
 			this.#db
 				.query("INSERT INTO nodes(id,goal_id,kind,content,status,author,created_at) VALUES (?,?,'goal',?,NULL,'user',?)")
 				.run(crypto.randomUUID(), goal.id, prompt, now);
@@ -205,6 +223,11 @@ export class GraphStore {
 		this.#db
 			.query("UPDATE goals SET status = ?, summary = COALESCE(?, summary), updated_at = ? WHERE id = ?")
 			.run(status, summary ?? null, Date.now(), goal.id);
+	}
+
+	/** Record this process as the running goal's owner and renew its lease. */
+	claimGoal(): void {
+		this.#db.query("UPDATE goals SET owner_pid = ?, owner_seen_at = ? WHERE status = 'running'").run(process.pid, Date.now());
 	}
 
 	bumpGeneration(): number {
@@ -439,8 +462,14 @@ export class GraphStore {
 		return run ?? undefined;
 	}
 
-	recoverInterrupted(): boolean {
+	/**
+	 * Mark a running goal whose owner is gone as interrupted. A goal another live process
+	 * still owns (`alive` says yes and the lease is fresh) is left alone.
+	 */
+	recoverInterrupted(alive: (pid: number) => boolean = () => false): boolean {
 		const recover = this.#db.transaction(() => {
+			const goal = this.getGoal();
+			if (goal && liveOwner(goal, alive) !== undefined) return false;
 			const goals = this.#db.query("UPDATE goals SET status = 'interrupted', updated_at = ? WHERE status = 'running'").run(Date.now());
 			const intents = this.#db.query("UPDATE nodes SET status = 'interrupted' WHERE kind = 'intent' AND status = 'running'").run();
 			const runs = this.#db.query("UPDATE runs SET status = 'ended', ended_at = ? WHERE status = 'active'").run(Date.now());
@@ -472,6 +501,9 @@ function migrate(db: Database): void {
 	const runColumns = db.query("PRAGMA table_info(runs)").all() as Array<{ name: string }>;
 	if (!runColumns.some(c => c.name === "agent_id")) db.exec("ALTER TABLE runs ADD COLUMN agent_id TEXT");
 	if (!runColumns.some(c => c.name === "output")) db.exec("ALTER TABLE runs ADD COLUMN output TEXT");
+	const goalColumns = db.query("PRAGMA table_info(goals)").all() as Array<{ name: string }>;
+	if (!goalColumns.some(c => c.name === "owner_pid")) db.exec("ALTER TABLE goals ADD COLUMN owner_pid INTEGER");
+	if (!goalColumns.some(c => c.name === "owner_seen_at")) db.exec("ALTER TABLE goals ADD COLUMN owner_seen_at INTEGER");
 	// The intent status CHECK gained 'stopped'; SQLite cannot alter a CHECK, so the table is rebuilt.
 	const nodes = db.query("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'nodes'").get() as { sql: string } | null;
 	if (nodes && !nodes.sql.includes("'stopped'")) {

@@ -47,6 +47,7 @@ Like ARTEX, the engine is event-driven and the planner works alongside the worke
 
 - The planner runs when the goal starts or resumes, when workers finish (bursts within 800 ms become one round), when you add a hint, and on a heartbeat when nothing else woke it for the configured time. It never runs twice at once.
 - Pending intents go to free worker slots as soon as they exist, also while the planner is still planning.
+- The goal belongs to the omp process that started or resumed it; that process renews a lease every second. Another omp opened in the same project leaves a goal whose owner is alive alone and refuses `stop`/`resume`/`drop` for it. The goal becomes `interrupted` only when its owner exits or stops renewing for 30 s, seen at the next omp start.
 - When the planner resolves the goal, running workers are stopped. When a round ends with nothing pending, nothing running and no verdict, the goal is blocked. After 60 planner rounds the goal stops (`/artex resume` continues).
 - `achieved` must cite `evidence_ids`: facts of the goal, at least one an observed worker fact (not an engine note or a `Confidence: inferred` fact), as ARTEX's `prove_goal` requires evidence.
 - An intent with the same wording (ignoring case, spacing and trailing punctuation) as a pending or running one is refused, as ARTEX's `add_intent` does. Unlike ARTEX, numbers count: "chapter 1" and "chapter 2" are different intents.

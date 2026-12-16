@@ -159,6 +159,7 @@ class GoalEngine implements Engine {
 		this.#store.setIntentStatusWhere("interrupted", "pending");
 		this.#store.bumpGeneration();
 		this.#store.setGoalStatus("running");
+		this.#store.claimGoal();
 		this.#events.changed();
 		this.#begin("goal resumed");
 	}
@@ -430,6 +431,8 @@ class GoalEngine implements Engine {
 
 	#onTick(launch: Launch): void {
 		if (!this.#live(launch)) return;
+		// Renew the owner lease so another omp process opening this project leaves the goal alone.
+		this.#store.claimGoal();
 		for (const command of this.#store.pendingCommands()) {
 			if (command.goal_id !== this.#store.getGoal()?.id) {
 				this.#store.finishCommand(command.id, "ignored: belongs to another goal");

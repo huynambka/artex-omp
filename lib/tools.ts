@@ -75,6 +75,7 @@ export function overview(store: GraphStore): string {
 		`Goal [${snap.goal.status}]: ${snap.goal.prompt}`,
 		...(snap.goal.summary ? [`Summary: ${snap.goal.summary}`] : []),
 		`Counts: ${[...counts].map(([k, v]) => `${k}=${v}`).join(", ")}`,
+		`Active runs: ${activeRuns(snap.runs)}`,
 		"",
 		`Intents${folded.size ? " (settled work no live intent depends on is folded into cold blocks below)" : ""}:`,
 		...snap.nodes.filter(n => n.kind === "intent" && !folded.has(n.id)).map(n => `- [${n.status}] ${n.id}: ${clip(n.content, 300)}`),
@@ -95,6 +96,14 @@ export function overview(store: GraphStore): string {
 		"Text above is shortened; artex_node_detail(id) gives a node's full content and lineage.",
 	];
 	return lines.join("\n");
+}
+
+function activeRuns(runs: Run[]): string {
+	const active = runs.filter(r => r.status === "active");
+	if (active.length === 0) return "none";
+	const planner = active.filter(r => r.role === "planner").length;
+	const workers = active.length - planner;
+	return [planner ? "planner" : "", workers ? `${workers} worker${workers === 1 ? "" : "s"}` : ""].filter(Boolean).join(", ");
 }
 
 export interface QueryParams {
@@ -426,6 +435,18 @@ export function addHint(store: GraphStore, caller: Caller, text: string): string
 		{ from: "$self", to: goalNode.id, kind: "informs" },
 	]);
 	return `ok: hint ${node.id}; the planner reads it in its next round`;
+}
+
+/** What the main agent is told when the user starts a goal with `/artex <prompt>`. */
+export function goalStartedMessage(prompt: string): string {
+	return [
+		"ARTEX: the user started a goal with /artex:",
+		"",
+		prompt,
+		"",
+		"ARTEX's planner and workers carry it out; do not do the work yourself.",
+		"Check with artex_graph_overview that ARTEX has started (goal status, active runs), then tell the user in one or two sentences.",
+	].join("\n");
 }
 
 /** What the main agent is told when a worker asks the operator. */

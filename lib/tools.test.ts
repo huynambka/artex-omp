@@ -90,6 +90,14 @@ describe("graph tools permissions", () => {
 		expect(store.getGoal()?.summary).toBe(`done\nEvidence: ${fact.id}`);
 		expect(overview(store)).toContain("prefer tests");
 	});
+
+	test("overview tells which runs are active", () => {
+		const store = fresh();
+		expect(overview(store)).toContain("Active runs: none");
+		store.beginRun("planner", 0);
+		workerRun(store);
+		expect(overview(store)).toContain("Active runs: planner, 1 worker");
+	});
 });
 
 describe("duplicate intents (refused server-side, like ARTEX add_intent)", () => {

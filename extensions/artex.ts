@@ -7,7 +7,7 @@ import { artexCompletions } from "../lib/completions";
 import { createDispatcher, createSteerer } from "../lib/dispatch";
 import { createEngine, type Engine } from "../lib/engine";
 import { ArtexError, type GraphStore, openStore } from "../lib/store";
-import { operatorMessage, registerGraphTools } from "../lib/tools";
+import { goalStartedMessage, operatorMessage, registerGraphTools } from "../lib/tools";
 import { PLANNER_KEY } from "../lib/agent-state";
 import { agentTranscript, TranscriptReader, transcriptDir } from "../lib/transcript";
 import { showArtex } from "../lib/view";
@@ -181,6 +181,11 @@ export default function (pi: ExtensionAPI) {
 					main.engine.start(input);
 					ctx.ui.notify("ARTEX: goal started.", "info");
 					ensureWeb(main);
+					// The main agent learns the goal and confirms ARTEX picked it up (a turn starts when idle).
+					pi.sendMessage(
+						{ customType: "artex-goal", content: goalStartedMessage(input), display: true, attribution: "agent" },
+						{ triggerTurn: true, deliverAs: "followUp" },
+					);
 				}
 			} catch (err) {
 				if (!(err instanceof ArtexError)) throw err;

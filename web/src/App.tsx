@@ -176,18 +176,30 @@ function Canvas({
 	const { nodes, edges } = useMemo(() => toFlow(snapshot), [snapshot]);
 	// Positions the user dragged nodes to; they survive live updates (until reload).
 	const [moved, setMoved] = useState<ReadonlyMap<string, { x: number; y: number }>>(new Map());
+	// Sizes React Flow measured. It hides a node passed without `measured` until it is measured again,
+	// so dropping them blanks the whole graph on every drag step and live update.
+	const [measured, setMeasured] = useState<ReadonlyMap<string, { width: number; height: number }>>(new Map());
 	const shown = useMemo(
-		() => nodes.map(n => ({ ...n, position: moved.get(n.id) ?? n.position, selected: n.id === selectedId })),
-		[nodes, moved, selectedId],
+		() => nodes.map(n => ({ ...n, position: moved.get(n.id) ?? n.position, measured: measured.get(n.id), selected: n.id === selectedId })),
+		[nodes, moved, measured, selectedId],
 	);
 	const onNodesChange = useCallback<OnNodesChange<FlowNode>>(changes => {
 		const moves = changes.getByType("position").filter(c => c.position);
-		if (moves.length === 0) return;
-		setMoved(prev => {
-			const next = new Map(prev);
-			for (const c of moves) if (c.position) next.set(c.id, c.position);
-			return next;
-		});
+		if (moves.length > 0) {
+			setMoved(prev => {
+				const next = new Map(prev);
+				for (const c of moves) if (c.position) next.set(c.id, c.position);
+				return next;
+			});
+		}
+		const sizes = changes.getByType("dimensions").filter(c => c.dimensions);
+		if (sizes.length > 0) {
+			setMeasured(prev => {
+				const next = new Map(prev);
+				for (const c of sizes) if (c.dimensions) next.set(c.id, c.dimensions);
+				return next;
+			});
+		}
 	}, []);
 	const flow = useReactFlow();
 	const count = nodes.length;

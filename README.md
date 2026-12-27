@@ -10,7 +10,7 @@ omp plugin install github:huynambka/artex-omp     # from GitHub
 omp plugin install --scope project github:huynambka/artex-omp
 ```
 
-Restart omp after installing.
+Restart omp after installing. A project gets its `graph.sqlite` with its first `/artex <prompt>`; until then ARTEX creates and opens no database there.
 
 ## Commands
 

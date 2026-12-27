@@ -195,6 +195,13 @@ class GoalEngine implements Engine {
 		clearInterval(launch.tick);
 	}
 
+	/** The engine itself stops the goal: its workers are aborted, so their intents wait for a resume. */
+	#abandon(): void {
+		this.#store.setIntentStatusWhere("running", "interrupted");
+		this.#store.setGoalStatus("stopped");
+		this.#end();
+	}
+
 	async #settle(): Promise<void> {
 		if (this.#inflight.size === 0) return;
 		const timeout = Promise.withResolvers<void>();
@@ -259,8 +266,7 @@ class GoalEngine implements Engine {
 		const round = this.#runPlanner(launch, reasons)
 			.catch(err => {
 				if (!this.#live(launch)) return;
-				this.#store.setGoalStatus("stopped");
-				this.#end();
+				this.#abandon();
 				this.#events.notify(`ARTEX: engine error: ${err instanceof Error ? err.message : String(err)}`, "error");
 			})
 			.finally(() => {
@@ -305,8 +311,7 @@ class GoalEngine implements Engine {
 	async #runPlanner(launch: Launch, reasons: string[]): Promise<void> {
 		launch.rounds++;
 		if (launch.rounds > LIMITS.maxPlannerRounds) {
-			this.#store.setGoalStatus("stopped");
-			this.#end();
+			this.#abandon();
 			this.#events.notify(`ARTEX: stopped after ${LIMITS.maxPlannerRounds} planner rounds; use /artex resume to continue.`, "warning");
 			return;
 		}
@@ -379,10 +384,11 @@ class GoalEngine implements Engine {
 			intentId: intent.id,
 			signal: slot.controller.signal,
 		}).then(result => {
-			const stillCurrent = this.#live(launch) && !result.aborted;
-			if (stillCurrent && this.#store.getNode(intent.id)?.status === "running") {
+			// Nobody else settles this intent once its worker is gone: also when omp aborted the worker itself, or
+			// the planner resolved the goal moments ago. Our own aborts set the status first or end the launch.
+			if (launch === this.#launch && this.#store.getNode(intent.id)?.status === "running") {
 				this.#store.setIntentStatus(intent.id, "failed");
-				const detail = (result.error ?? result.output).slice(0, 500);
+				const detail = (result.error || result.output || (result.aborted ? "aborted" : "no output")).slice(0, 500);
 				this.#store.addNode({ kind: "fact", author: "engine", content: `[failed] worker exited without finishing: ${detail}` }, [
 					{ from: intent.id, to: "$self", kind: "yields" },
 				]);

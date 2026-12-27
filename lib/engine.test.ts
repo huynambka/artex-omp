@@ -164,6 +164,66 @@ describe("engine", () => {
 		expect(fact.content).toContain("forgot to finish");
 	});
 
+	test("a worker omp aborts on its own does not leave its intent running", async () => {
+		const { store, engine, until } = setup(async (req, s) => {
+			if (planner(req)) {
+				if (roundOf(req) === 1) add(s, req, "a");
+				else resolveGoal(s, "artex-planner", { run_token: req.runToken, status: "blocked", summary: "gave up" });
+				return OK;
+			}
+			return { ok: false, output: "", aborted: true };
+		});
+		engine.start("g");
+		await until(() => store.getGoal()?.status === "blocked");
+		const intent = store.listNodes({ kind: "intent" })[0]!;
+		expect(intent.status).toBe("failed");
+		expect(store.yieldsOf(intent.id).map(f => f.content)).toEqual(["[failed] worker exited without finishing: aborted"]);
+	});
+
+	test("a worker that exits between the goal's resolution and the end of the round does not stay running", async () => {
+		const resolved = gate();
+		const { store, engine, notes, until } = setup(async (req, s) => {
+			if (planner(req)) {
+				add(s, req, "a");
+				await until(() => engine.agents().some(a => a.role === "worker"));
+				resolveGoal(s, "artex-planner", { run_token: req.runToken, status: "blocked", summary: "no way" });
+				resolved.open();
+				await until(() => !engine.agents().some(a => a.role === "worker"));
+				return OK;
+			}
+			await resolved.promise;
+			return OK;
+		});
+		engine.start("g");
+		await until(() => notes.some(n => n.includes("goal blocked")));
+		expect(store.listNodes({ kind: "intent" })[0]?.status).toBe("failed");
+	});
+
+	test("a planner failure interrupts running intents; resume runs them again", async () => {
+		let broken = true;
+		const { store, engine, notes, until } = setup(async (req, s) => {
+			if (planner(req)) {
+				if (s.listNodes({ kind: "intent" }).length === 0) add(s, req, "a");
+				else if (broken) return { ok: false, output: "", error: "model down", aborted: false };
+				else if (done(s) === 1) achieve(s, req, "ok");
+				return OK;
+			}
+			if (broken) return waitAbort(req.signal);
+			finishIntent(s, "artex-worker", { run_token: req.runToken, status: "done", summary: "w" });
+			return OK;
+		});
+		engine.start("g");
+		await until(() => engine.agents().some(a => a.role === "worker"));
+		engine.hint("wake up");
+		await until(() => notes.some(n => n.includes("model down")));
+		expect(store.getGoal()?.status).toBe("stopped");
+		expect(store.listNodes({ kind: "intent" })[0]?.status).toBe("interrupted");
+		broken = false;
+		engine.resume();
+		await until(() => store.getGoal()?.status === "achieved");
+		expect(done(store)).toBe(1);
+	});
+
 	test("a finished worker wakes the planner while other workers keep running", async () => {
 		const slow = gate();
 		let roundsWhileSlowRuns = 0;

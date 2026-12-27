@@ -18,7 +18,7 @@ Restart omp after installing.
 |---|---|
 | `/artex <prompt>` | Create a goal and run it (one goal at a time). The main agent is told the goal, checks that ARTEX started and confirms in a sentence or two |
 | `/artex web` | Print the URL of the live web view. The server runs only while a goal exists (started with the goal, on `resume` or `/artex web`; stopped by `drop`), on a random localhost port with a token in the URL: exploration graph, and an Agents page (running agents on top, the planner as one agent with all its rounds, each worker with its intent and transcript) |
-| `/artex show` | Fullscreen TUI with two tabs (`Tab` or `1`/`2`). **Agents**: running agents first, then finished ones, newest first; the planner is one agent whose transcript joins all its rounds (as in ARTEX), each round headed by its time and what woke it; the selected agent's live transcript on the right. **Graph**: the exploration graph drawn with box characters, laid out left to right like the web view; scroll with arrows/`hjkl`, `H`/`L` and PgUp/PgDn by page, `g` back to the top-left |
+| `/artex show` | Fullscreen view with two tabs (`Tab` or `1`/`2`), drawn natively in Tern (click an agent to select it, hover a graph node for its full text) and as text rows in other terminals. **Agents**: running agents first, then finished ones, newest first; the planner is one agent whose transcript joins all its rounds (as in ARTEX), each round headed by its time and what woke it; the selected agent's live transcript on the right. **Graph**: the exploration graph, laid out left to right like the web view; in Tern scroll it with the mouse or trackpad, elsewhere (box characters) with arrows/`hjkl`, `H`/`L` and PgUp/PgDn by page, `g` back to the top-left |
 | `/artex config` | Set worker concurrency (typed number), planner heartbeat, and the planner/worker model and effort (TUI picker); see below |
 | `/artex hint <text>` | Add a user hint; the planner takes it into account next round |
 | `/artex stop` / `/artex resume` | Stop all agents (graph kept) / continue |
@@ -28,7 +28,7 @@ Typing `/artex ` suggests subcommands; `/artex config …` suggests each next wo
 
 ## Config
 
-`/artex config` opens a menu in the TUI; the model and effort entries open ARTEX's own pickers, laid out like omp's `/model` (providers, search, context window, price, reasoning) and `/effort` (only the levels the chosen model supports). omp's own `/model` and `/effort` are not changed. The same settings can be set directly:
+`/artex config` opens a menu in the TUI, in omp's own selectors (native in Tern): models are searchable and show context window, price and reasoning; efforts list only the levels the chosen model supports. omp's own `/model` and `/effort` are not changed. The same settings can be set directly:
 
 ```text
 /artex config show

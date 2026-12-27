@@ -3,22 +3,24 @@ import { truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { agentRows } from "./agent-state";
 import { type ShowStyle, renderShow, renderTabBar, type ShowTab } from "./agents-view";
 import type { Engine } from "./engine";
+import { nativeShowSupported, showNative } from "./native-view";
 import { renderGraphTab } from "./graph-ascii";
 import type { GraphStore } from "./store";
 import { agentTranscript, TranscriptReader } from "./transcript";
 
-export function fitAnsi(text: string, width: number): string {
+function fitAnsi(text: string, width: number): string {
 	if (width <= 0) return "";
 	const cut = visibleWidth(text) > width ? truncate(text, width) : text;
 	return cut + " ".repeat(Math.max(0, width - visibleWidth(cut)));
 }
 
-/** Fullscreen view with two tabs: agents + transcript, and the exploration graph. */
+/** Fullscreen view with two tabs: agents + transcript, and the exploration graph. Tern draws it natively, other terminals as rows. */
 export async function showArtex(ctx: ExtensionContext, store: GraphStore, engine: Engine): Promise<void> {
 	if (ctx.mode !== "tui") {
 		ctx.ui.notify("ARTEX: /artex show needs the TUI", "warning");
 		return;
 	}
+	if (nativeShowSupported()) return showNative(ctx, store, engine);
 	await ctx.ui.custom<undefined>(
 		(ui, theme, _keys, done) => {
 			const reader = new TranscriptReader();
@@ -180,6 +182,6 @@ export async function showArtex(ctx: ExtensionContext, store: GraphStore, engine
 				},
 			};
 		},
-		{ fullscreen: true },
+		{ overlay: true, fullscreen: true },
 	);
 }

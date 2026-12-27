@@ -10,13 +10,13 @@ import {
 	parseConfigArgs,
 	saveConfig,
 } from "./config";
-import { EFFORT_INFO, effortsFor, filterModels, type ModelEntry, modelDetail, toModelEntry } from "./pickers";
+import { showConfigHub } from "./config-view";
+import { nativeShowSupported } from "./native-view";
+import { EFFORT_INFO, effortsFor, filterModels, HEARTBEAT_CHOICES, type ModelEntry, modelDetail, toModelEntry } from "./pickers";
 import { ArtexError, type Role } from "./store";
 
 const SESSION_MODEL = "(session model)";
 const DEFAULT_EFFORT = "(model default)";
-const DONE = "Done";
-const HEARTBEAT_CHOICES = ["1m", "2m", "5m", "10m", "15m", "30m", "60m"];
 
 /** A model name as the user typed it → the exact `provider/id` omp resolves it to. */
 function resolveModel(ctx: ExtensionContext, spec: string): string {
@@ -90,7 +90,8 @@ async function askWorkers(ctx: ExtensionContext, current: number): Promise<Confi
 	}
 }
 
-async function interactive(ctx: ExtensionContext): Promise<void> {
+/** The menu of terminals without native drawing. Every pick is saved at once; Escape closes it. */
+async function menu(ctx: ExtensionContext): Promise<void> {
 	for (;;) {
 		const cfg = loadConfig(ctx.cwd);
 		const entries: Array<[string, () => Promise<ConfigChange | undefined>]> = [
@@ -101,8 +102,9 @@ async function interactive(ctx: ExtensionContext): Promise<void> {
 			[
 				`Planner heartbeat: ${formatHeartbeat(cfg.heartbeatSeconds)}`,
 				async () => {
-					const choice = await ctx.ui.select(`Planner heartbeat (current: ${formatHeartbeat(cfg.heartbeatSeconds)})`, HEARTBEAT_CHOICES);
-					return choice === undefined ? undefined : { kind: "heartbeat", value: Number.parseInt(choice, 10) * 60 };
+					const choice = await ctx.ui.select(`Planner heartbeat (current: ${formatHeartbeat(cfg.heartbeatSeconds)})`, HEARTBEAT_CHOICES.map(formatHeartbeat));
+					const value = HEARTBEAT_CHOICES.find(s => formatHeartbeat(s) === choice);
+					return value === undefined ? undefined : { kind: "heartbeat", value };
 				},
 			],
 			[`Planner model: ${cfg.planner.model ?? SESSION_MODEL}`, () => pickModel(ctx, "planner")],
@@ -110,12 +112,29 @@ async function interactive(ctx: ExtensionContext): Promise<void> {
 			[`Worker model: ${cfg.worker.model ?? SESSION_MODEL}`, () => pickModel(ctx, "worker")],
 			[`Worker effort: ${cfg.worker.effort ?? DEFAULT_EFFORT}`, () => pickEffort(ctx, "worker")],
 		];
-		const choice = await ctx.ui.select("ARTEX config", [...entries.map(([label]) => label), DONE]);
+		const choice = await ctx.ui.select("ARTEX config", entries.map(([label]) => label));
 		const entry = entries.find(([label]) => label === choice);
 		if (!entry) return;
 		const change = await entry[1]();
 		if (change) save(ctx, change);
 	}
+}
+
+async function interactive(ctx: ExtensionContext): Promise<void> {
+	if (!nativeShowSupported()) return menu(ctx);
+	const before = loadConfig(ctx.cwd);
+	await showConfigHub(ctx, {
+		models: modelEntries(ctx),
+		session: toModelEntry(ctx.models.current()),
+		config: before,
+		save(change) {
+			const next = applyChange(loadConfig(ctx.cwd), change);
+			saveConfig(ctx.cwd, next);
+			return next;
+		},
+	});
+	const after = describeConfig(loadConfig(ctx.cwd));
+	if (after !== describeConfig(before)) ctx.ui.notify(`${after} (applies from the next agent / round)`, "info");
 }
 
 /** `/artex config …`: no arguments opens the picker in the TUI; arguments set one value. */

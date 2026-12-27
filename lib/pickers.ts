@@ -75,6 +75,9 @@ export const EFFORT_INFO: Record<Effort, string> = {
 	max: "Maximum reasoning the model supports",
 };
 
+/** Planner heartbeats offered, in seconds; `/artex config heartbeat` takes any. */
+export const HEARTBEAT_CHOICES = [60, 120, 300, 600, 900, 1800, 3600];
+
 /** Levels to offer: what the model accepts (plus off); every level when the model is unknown. */
 export function effortsFor(model: ModelEntry | undefined): Effort[] {
 	if (!model) return [...EFFORTS];

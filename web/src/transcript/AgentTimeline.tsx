@@ -2,8 +2,8 @@
 // lines share one trace; messages stand alone.
 import { FileText } from "lucide-react";
 import { useMemo } from "react";
-import { type AgentRow, agentState, busyMs, endedAt, startedAt } from "../../../lib/agent-state";
-import { buildSteps, type Step, type TranscriptItem } from "../../../lib/transcript-model";
+import { type AgentRow, agentState, busyMs, endedAt, roundsText, startedAt } from "../../../lib/agent-state";
+import { buildSteps, roundTitle, type Step, type TranscriptItem } from "../../../lib/transcript-model";
 import { Markdown } from "./Markdown";
 import { ReasoningStep, ToolStep, WorkingIndicator } from "./Steps";
 import { Trace, TraceCollapsible, TraceIcon, TraceLine, TraceTitle } from "./Trace";
@@ -25,7 +25,7 @@ function RoundHeader({ step, now }: { step: Extract<Step, { kind: "round" }>; no
 	return (
 		<div className="round">
 			<div className="round-line">
-				<span className="round-title">Round {step.round}</span>
+				<span className="round-title">{roundTitle(step.round)}</span>
 				<span className="tabular">{new Date(step.startedAt).toLocaleTimeString()}</span>
 				<span className="tabular">{running ? `running ${duration(now - step.startedAt)}` : duration((step.endedAt ?? now) - step.startedAt)}</span>
 				{step.woken && <span className="round-woken truncate">woken by {step.woken}</span>}
@@ -85,7 +85,7 @@ export function AgentTimeline({ row, items, now }: { row: AgentRow; items: Trans
 				<h3>{planner ? "Planner" : "Worker"}</h3>
 				<span className={`badge badge-${STATE_TONE[state]}`}>{state}</span>
 				{planner ? (
-					<span className="tabular">{row.runs.length === 1 ? "1 round" : `${row.runs.length} rounds`}</span>
+					<span className="tabular">{roundsText(row)}</span>
 				) : (
 					<span className="mono">{row.key}</span>
 				)}

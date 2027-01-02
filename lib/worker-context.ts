@@ -49,7 +49,7 @@ export function workerContext(store: GraphStore, intentId: string): string {
 	let factsTitle = "Facts from this intent's lineage";
 	if (facts.length === 0 && refs.length === 0) {
 		facts.push(...store.listNodes({ kind: "fact" }).slice(-fallbackFacts).reverse());
-		factsTitle = "Latest facts of the goal";
+		factsTitle = "Latest facts of the task";
 	}
 
 	const hints = store.listNodes({ kind: "hint" });

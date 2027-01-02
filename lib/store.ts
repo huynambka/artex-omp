@@ -4,14 +4,21 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 
 export type GoalStatus = "running" | "stopped" | "interrupted" | "achieved" | "blocked";
-export type NodeKind = "goal" | "intent" | "fact" | "hint" | "digest";
+export type NodeKind = "goal" | "subgoal" | "intent" | "fact" | "hint" | "digest";
 export type IntentStatus = "pending" | "running" | "done" | "failed" | "interrupted" | "stopped";
+/** `open` and `met` belong to goals (`subgoal` nodes), the rest to intents. */
+export type NodeStatus = IntentStatus | "open" | "met";
 export type Author = "user" | "planner" | "worker" | "engine";
-export type EdgeKind = "spawns" | "yields" | "derived_from" | "informs" | "summarizes";
+export type EdgeKind = "spawns" | "yields" | "derived_from" | "informs" | "summarizes" | "proves";
 export type Role = "planner" | "worker";
+/** Agents the engine launches. The decomposer's run is recorded as a planner run (round 0), as in ARTEX. */
+export type AgentKind = Role | "goals";
 
+/** One task: the user's main goal and how far it is. Its smaller goals are `subgoal` nodes. */
 export interface Goal {
 	id: string;
+	/** What the user calls it: `#1`, `#2`, … within the project. */
+	number: number;
 	prompt: string;
 	status: GoalStatus;
 	generation: number;
@@ -21,6 +28,16 @@ export interface Goal {
 	/** The omp process running the goal, and when it last renewed its lease (see OWNER_LEASE_MS). */
 	owner_pid: number | null;
 	owner_seen_at: number | null;
+	/** When the main goal was split into goals; null until the decomposer has succeeded. */
+	decomposed_at: number | null;
+}
+
+/** A task as listed in the history. */
+export interface TaskSummary extends Goal {
+	goals_total: number;
+	goals_met: number;
+	intents: number;
+	facts: number;
 }
 
 /** Intents one planner round may add (enforced by artex_graph_submit). */
@@ -41,9 +58,13 @@ export interface GraphNode {
 	goal_id: string;
 	kind: NodeKind;
 	content: string;
-	status: IntentStatus | null;
+	status: NodeStatus | null;
 	author: Author;
 	created_at: number;
+	/** Number of a goal within its task; null for other nodes. */
+	number: number | null;
+	/** Why a goal is met, in the planner's words. */
+	result: string | null;
 }
 
 export interface GraphEdge {
@@ -118,7 +139,8 @@ export interface NewNode {
 	kind: NodeKind;
 	content: string;
 	author: Author;
-	status?: IntentStatus;
+	status?: NodeStatus;
+	number?: number;
 }
 
 export interface NewEdge {
@@ -134,19 +156,24 @@ export class ArtexError extends Error {
 	}
 }
 
+const nodesTable = (name: string) => `CREATE TABLE IF NOT EXISTS ${name}(id TEXT PRIMARY KEY, goal_id TEXT NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL CHECK(kind IN ('goal','subgoal','intent','fact','hint','digest')),
+  content TEXT NOT NULL,
+  status TEXT CHECK(status IS NULL OR status IN ('pending','running','done','failed','interrupted','stopped','open','met')),
+  author TEXT NOT NULL CHECK(author IN ('user','planner','worker','engine')), created_at INTEGER NOT NULL,
+  number INTEGER, result TEXT);`;
+
+const edgesTable = (name: string) => `CREATE TABLE IF NOT EXISTS ${name}(goal_id TEXT NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
+  from_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE, to_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL CHECK(kind IN ('spawns','yields','derived_from','informs','summarizes','proves')), PRIMARY KEY(from_id,to_id,kind));`;
+
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS goals(id TEXT PRIMARY KEY, prompt TEXT NOT NULL,
   status TEXT NOT NULL CHECK(status IN ('running','stopped','interrupted','achieved','blocked')),
   generation INTEGER NOT NULL DEFAULT 0, summary TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
-  owner_pid INTEGER, owner_seen_at INTEGER);
-CREATE UNIQUE INDEX IF NOT EXISTS goals_single ON goals((1));
-CREATE TABLE IF NOT EXISTS nodes(id TEXT PRIMARY KEY, goal_id TEXT NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
-  kind TEXT NOT NULL CHECK(kind IN ('goal','intent','fact','hint','digest')),
-  content TEXT NOT NULL, status TEXT CHECK(status IS NULL OR status IN ('pending','running','done','failed','interrupted','stopped')),
-  author TEXT NOT NULL CHECK(author IN ('user','planner','worker','engine')), created_at INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS edges(goal_id TEXT NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
-  from_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE, to_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
-  kind TEXT NOT NULL CHECK(kind IN ('spawns','yields','derived_from','informs','summarizes')), PRIMARY KEY(from_id,to_id,kind));
+  owner_pid INTEGER, owner_seen_at INTEGER, number INTEGER, decomposed_at INTEGER);
+${nodesTable("nodes")}
+${edgesTable("edges")}
 CREATE TABLE IF NOT EXISTS runs(token TEXT PRIMARY KEY, goal_id TEXT NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
   generation INTEGER NOT NULL, role TEXT NOT NULL CHECK(role IN ('planner','worker')), intent_id TEXT,
   status TEXT NOT NULL CHECK(status IN ('active','ended')), started_at INTEGER NOT NULL, ended_at INTEGER);
@@ -163,74 +190,148 @@ CREATE TABLE IF NOT EXISTS cold_members(block_id TEXT NOT NULL REFERENCES cold_b
   node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE, PRIMARY KEY(block_id, node_id));
 `;
 
-export class GraphStore {
+/** Created after the migration: they name columns older databases lack. */
+const INDEXES = `
+CREATE UNIQUE INDEX IF NOT EXISTS goals_number ON goals(number);
+CREATE INDEX IF NOT EXISTS nodes_goal ON nodes(goal_id);
+CREATE INDEX IF NOT EXISTS edges_goal ON edges(goal_id);
+CREATE INDEX IF NOT EXISTS edges_to ON edges(to_id);
+CREATE INDEX IF NOT EXISTS runs_goal ON runs(goal_id);
+CREATE INDEX IF NOT EXISTS runs_agent ON runs(agent_id);
+`;
+
+/** Every task of a project: one database holds them all, finished ones included. */
+export class ProjectStore {
 	readonly #db: Database;
 
 	constructor(db: Database) {
 		this.#db = db;
 	}
 
+	/** Every task, newest first. */
+	tasks(): TaskSummary[] {
+		return this.#db
+			.query(
+				`SELECT g.*, COALESCE(SUM(n.kind = 'subgoal'), 0) AS goals_total,
+				COALESCE(SUM(n.kind = 'subgoal' AND n.status = 'met'), 0) AS goals_met,
+				COALESCE(SUM(n.kind = 'intent'), 0) AS intents, COALESCE(SUM(n.kind = 'fact'), 0) AS facts
+				FROM goals g LEFT JOIN nodes n ON n.goal_id = g.id GROUP BY g.id ORDER BY g.number DESC`,
+			)
+			.all() as TaskSummary[];
+	}
+
+	createTask(prompt: string): GraphStore {
+		const id = crypto.randomUUID();
+		this.#db
+			.transaction(() => {
+				const now = Date.now();
+				const { next } = this.#db.query("SELECT COALESCE(MAX(number), 0) + 1 AS next FROM goals").get() as { next: number };
+				this.#db
+					.query(
+						"INSERT INTO goals(id,number,prompt,status,generation,created_at,updated_at,owner_pid,owner_seen_at) VALUES (?,?,?,'running',0,?,?,?,?)",
+					)
+					.run(id, next, prompt, now, now, process.pid, now);
+				this.#db
+					.query("INSERT INTO nodes(id,goal_id,kind,content,status,author,created_at) VALUES (?,?,'goal',?,NULL,'user',?)")
+					.run(crypto.randomUUID(), id, prompt, now);
+			})
+			.immediate();
+		return new GraphStore(this.#db, id);
+	}
+
+	#scoped(sql: string, id: string): GraphStore | undefined {
+		const row = this.#db.query(sql).get(id) as { task: string } | null;
+		return row ? new GraphStore(this.#db, row.task) : undefined;
+	}
+
+	task(id: string): GraphStore | undefined {
+		return this.#scoped("SELECT id AS task FROM goals WHERE id = ?", id);
+	}
+
+	/** The task a subagent was launched for. */
+	ofAgent(agentId: string): GraphStore | undefined {
+		return this.#scoped("SELECT goal_id AS task FROM runs WHERE agent_id = ?", agentId);
+	}
+
+	ofNode(id: string): GraphStore | undefined {
+		return this.#scoped("SELECT goal_id AS task FROM nodes WHERE id = ?", id);
+	}
+
+	ofQuestion(id: string): GraphStore | undefined {
+		return this.#scoped("SELECT goal_id AS task FROM questions WHERE id = ?", id);
+	}
+
+	ofBlock(id: string): GraphStore | undefined {
+		return this.#scoped("SELECT goal_id AS task FROM cold_blocks WHERE id = ?", id);
+	}
+
+	/** Questions of running tasks still waiting for the user. */
+	openQuestionCount(): number {
+		const row = this.#db
+			.query("SELECT COUNT(*) AS n FROM questions JOIN goals ON goals.id = questions.goal_id WHERE closed_at IS NULL AND goals.status = 'running'")
+			.get() as { n: number };
+		return row.n;
+	}
+
+	/**
+	 * Mark running tasks whose owner is gone as interrupted and return them. A task another live process
+	 * still owns (`alive` says yes and the lease is fresh) is left alone.
+	 */
+	recoverInterrupted(alive: (pid: number) => boolean = () => false): Goal[] {
+		const recover = this.#db.transaction(() => {
+			const interrupted: Goal[] = [];
+			const now = Date.now();
+			for (const goal of this.#db.query("SELECT * FROM goals ORDER BY number").all() as Goal[]) {
+				if (liveOwner(goal, alive) !== undefined) continue;
+				this.#db.query("UPDATE nodes SET status = 'interrupted' WHERE goal_id = ? AND kind = 'intent' AND status = 'running'").run(goal.id);
+				this.#db.query("UPDATE runs SET status = 'ended', ended_at = ? WHERE goal_id = ? AND status = 'active'").run(now, goal.id);
+				if (goal.status !== "running") continue;
+				this.#db.query("UPDATE goals SET status = 'interrupted', updated_at = ? WHERE id = ?").run(now, goal.id);
+				interrupted.push({ ...goal, status: "interrupted", updated_at: now });
+			}
+			return interrupted;
+		});
+		return recover.immediate();
+	}
+
+	close(): void {
+		this.#db.close();
+	}
+}
+
+/** The graph of one task. Every query is bound to it; tasks never see each other's rows. */
+export class GraphStore {
+	readonly #db: Database;
+	readonly taskId: string;
+
+	constructor(db: Database, taskId: string) {
+		this.#db = db;
+		this.taskId = taskId;
+	}
+
 	getGoal(): Goal | undefined {
-		return (this.#db.query("SELECT * FROM goals LIMIT 1").get() as Goal | null) ?? undefined;
+		return (this.#db.query("SELECT * FROM goals WHERE id = ?").get(this.taskId) as Goal | null) ?? undefined;
 	}
 
 	#requireGoal(): Goal {
 		const goal = this.getGoal();
-		if (!goal) throw new ArtexError("no goal.");
+		if (!goal) throw new ArtexError("this task was deleted.");
 		return goal;
 	}
 
 	goalNode(): GraphNode | undefined {
-		return (this.#db.query("SELECT * FROM nodes WHERE kind = 'goal' LIMIT 1").get() as GraphNode | null) ?? undefined;
+		return (this.#db.query("SELECT * FROM nodes WHERE goal_id = ? AND kind = 'goal'").get(this.taskId) as GraphNode | null) ?? undefined;
 	}
 
-	createGoal(prompt: string): Goal {
-		const create = this.#db.transaction(() => {
-			const existing = this.getGoal();
-			if (existing) throw new ArtexError(`a goal already exists (${existing.status}). Use /artex drop before creating a new one.`);
-			const now = Date.now();
-			const goal: Goal = {
-				id: crypto.randomUUID(),
-				prompt,
-				status: "running",
-				generation: 0,
-				summary: null,
-				created_at: now,
-				updated_at: now,
-				owner_pid: process.pid,
-				owner_seen_at: now,
-			};
-			this.#db
-				.query(
-					"INSERT INTO goals(id,prompt,status,generation,summary,created_at,updated_at,owner_pid,owner_seen_at) VALUES (?,?,?,?,?,?,?,?,?)",
-				)
-				.run(goal.id, goal.prompt, goal.status, goal.generation, goal.summary, goal.created_at, goal.updated_at, goal.owner_pid, goal.owner_seen_at);
-			this.#db
-				.query("INSERT INTO nodes(id,goal_id,kind,content,status,author,created_at) VALUES (?,?,'goal',?,NULL,'user',?)")
-				.run(crypto.randomUUID(), goal.id, prompt, now);
-			return goal;
-		});
-		try {
-			return create.immediate();
-		} catch (err) {
-			if (err instanceof ArtexError) throw err;
-			if (String((err as Error).message).includes("UNIQUE")) {
-				throw new ArtexError("a goal already exists. Use /artex drop before creating a new one.");
-			}
-			throw err;
-		}
-	}
-
-	setGoalStatus(status: GoalStatus, summary?: string): void {
+	/** The summary belongs to the verdict it comes with: a status without one clears it. */
+	setGoalStatus(status: GoalStatus, summary: string | null = null): void {
 		const goal = this.#requireGoal();
-		this.#db
-			.query("UPDATE goals SET status = ?, summary = COALESCE(?, summary), updated_at = ? WHERE id = ?")
-			.run(status, summary ?? null, Date.now(), goal.id);
+		this.#db.query("UPDATE goals SET status = ?, summary = ?, updated_at = ? WHERE id = ?").run(status, summary, Date.now(), goal.id);
 	}
 
 	/** Record this process as the running goal's owner and renew its lease. */
 	claimGoal(): void {
-		this.#db.query("UPDATE goals SET owner_pid = ?, owner_seen_at = ? WHERE status = 'running'").run(process.pid, Date.now());
+		this.#db.query("UPDATE goals SET owner_pid = ?, owner_seen_at = ? WHERE id = ? AND status = 'running'").run(process.pid, Date.now(), this.taskId);
 	}
 
 	bumpGeneration(): number {
@@ -251,10 +352,12 @@ export class GraphStore {
 				status: node.status ?? null,
 				author: node.author,
 				created_at: Date.now(),
+				number: node.number ?? null,
+				result: null,
 			};
 			this.#db
-				.query("INSERT INTO nodes(id,goal_id,kind,content,status,author,created_at) VALUES (?,?,?,?,?,?,?)")
-				.run(created.id, created.goal_id, created.kind, created.content, created.status, created.author, created.created_at);
+				.query("INSERT INTO nodes(id,goal_id,kind,content,status,author,created_at,number) VALUES (?,?,?,?,?,?,?,?)")
+				.run(created.id, created.goal_id, created.kind, created.content, created.status, created.author, created.created_at, created.number);
 			const insertEdge = this.#db.query("INSERT OR IGNORE INTO edges(goal_id,from_id,to_id,kind) VALUES (?,?,?,?)");
 			for (const edge of edges) {
 				const from = edge.from === "$self" ? created.id : edge.from;
@@ -267,7 +370,7 @@ export class GraphStore {
 	}
 
 	getNode(id: string): GraphNode | undefined {
-		return (this.#db.query("SELECT * FROM nodes WHERE id = ?").get(id) as GraphNode | null) ?? undefined;
+		return (this.#db.query("SELECT * FROM nodes WHERE id = ? AND goal_id = ?").get(id, this.taskId) as GraphNode | null) ?? undefined;
 	}
 
 	setIntentStatus(intentId: string, status: IntentStatus): void {
@@ -275,12 +378,12 @@ export class GraphStore {
 	}
 
 	setIntentStatusWhere(from: IntentStatus, to: IntentStatus): void {
-		this.#db.query("UPDATE nodes SET status = ? WHERE kind = 'intent' AND status = ?").run(to, from);
+		this.#db.query("UPDATE nodes SET status = ? WHERE goal_id = ? AND kind = 'intent' AND status = ?").run(to, this.taskId, from);
 	}
 
-	listNodes(filter: { kind?: NodeKind; status?: IntentStatus } = {}): GraphNode[] {
-		const where: string[] = [];
-		const args: string[] = [];
+	listNodes(filter: { kind?: NodeKind; status?: NodeStatus } = {}): GraphNode[] {
+		const where = ["goal_id = ?"];
+		const args = [this.taskId];
 		if (filter.kind) {
 			where.push("kind = ?");
 			args.push(filter.kind);
@@ -289,8 +392,65 @@ export class GraphStore {
 			where.push("status = ?");
 			args.push(filter.status);
 		}
-		const sql = `SELECT * FROM nodes${where.length ? ` WHERE ${where.join(" AND ")}` : ""} ORDER BY created_at, rowid`;
+		const sql = `SELECT * FROM nodes WHERE ${where.join(" AND ")} ORDER BY created_at, rowid`;
 		return this.#db.query(sql).all(...args) as GraphNode[];
+	}
+
+	/** The goals the main goal was split into, by number. */
+	subgoals(): GraphNode[] {
+		return this.listNodes({ kind: "subgoal" });
+	}
+
+	openSubgoals(): GraphNode[] {
+		return this.listNodes({ kind: "subgoal", status: "open" });
+	}
+
+	addSubgoal(text: string, author: "user" | "planner"): GraphNode {
+		return this.#db
+			.transaction(() => {
+				const root = this.goalNode();
+				if (!root) throw new ArtexError("this task was deleted.");
+				const { next } = this.#db.query("SELECT COALESCE(MAX(number), 0) + 1 AS next FROM nodes WHERE goal_id = ?").get(this.taskId) as { next: number };
+				return this.addNode({ kind: "subgoal", content: text, author, status: "open", number: next }, [{ from: root.id, to: "$self", kind: "spawns" }]);
+			})
+			.immediate();
+	}
+
+	/** Store the decomposer's goals and, with them, the mark that the main goal has been split. */
+	setSubgoals(texts: string[]): GraphNode[] {
+		return this.#db
+			.transaction(() => {
+				const added = texts.map(text => this.addSubgoal(text, "planner"));
+				this.#db.query("UPDATE goals SET decomposed_at = ? WHERE id = ?").run(Date.now(), this.taskId);
+				return added;
+			})
+			.immediate();
+	}
+
+	proveSubgoal(id: string, result: string, evidenceIds: string[]): void {
+		this.#db
+			.transaction(() => {
+				this.#db.query("UPDATE nodes SET status = 'met', result = ? WHERE id = ? AND goal_id = ? AND kind = 'subgoal'").run(result, id, this.taskId);
+				const edge = this.#db.query("INSERT OR IGNORE INTO edges(goal_id,from_id,to_id,kind) VALUES (?,?,?,'proves')");
+				for (const fact of evidenceIds) edge.run(this.taskId, fact, id);
+			})
+			.immediate();
+	}
+
+	/** Delete a goal; intents only it spawned hang off the main goal instead, so the graph stays connected. */
+	removeSubgoal(id: string): void {
+		this.#db
+			.transaction(() => {
+				const root = this.goalNode();
+				const spawned = this.edgesOf(id).filter(e => e.kind === "spawns" && e.from_id === id);
+				this.#db.query("DELETE FROM nodes WHERE id = ? AND goal_id = ? AND kind = 'subgoal'").run(id, this.taskId);
+				if (!root) return;
+				for (const { to_id } of spawned) {
+					if (this.edgesOf(to_id).some(e => e.kind === "spawns" && e.to_id === to_id)) continue;
+					this.#db.query("INSERT INTO edges(goal_id,from_id,to_id,kind) VALUES (?,?,?,'spawns')").run(this.taskId, root.id, to_id);
+				}
+			})
+			.immediate();
 	}
 
 	snapshot(): Snapshot | undefined {
@@ -299,8 +459,8 @@ export class GraphStore {
 		return {
 			goal,
 			nodes: this.listNodes(),
-			edges: this.#db.query("SELECT * FROM edges").all() as GraphEdge[],
-			runs: this.#db.query("SELECT * FROM runs ORDER BY started_at").all() as Run[],
+			edges: this.#db.query("SELECT * FROM edges WHERE goal_id = ?").all(this.taskId) as GraphEdge[],
+			runs: this.listRuns(),
 		};
 	}
 
@@ -326,9 +486,9 @@ export class GraphStore {
 		return run;
 	}
 
-	/** Runs of the current goal, oldest first. */
+	/** Runs of this task, oldest first. */
 	listRuns(): Run[] {
-		return this.#db.query("SELECT * FROM runs ORDER BY started_at, rowid").all() as Run[];
+		return this.#db.query("SELECT * FROM runs WHERE goal_id = ? ORDER BY started_at, rowid").all(this.taskId) as Run[];
 	}
 
 	endRun(token: string, output?: string): void {
@@ -347,12 +507,12 @@ export class GraphStore {
 	}
 
 	getQuestion(id: string): Question | undefined {
-		return (this.#db.query("SELECT * FROM questions WHERE id = ?").get(id) as Question | null) ?? undefined;
+		return (this.#db.query("SELECT * FROM questions WHERE id = ? AND goal_id = ?").get(id, this.taskId) as Question | null) ?? undefined;
 	}
 
 	/** Questions still waiting for an answer, oldest first. */
 	openQuestions(): Question[] {
-		return this.#db.query("SELECT * FROM questions WHERE closed_at IS NULL ORDER BY asked_at, rowid").all() as Question[];
+		return this.#db.query("SELECT * FROM questions WHERE goal_id = ? AND closed_at IS NULL ORDER BY asked_at, rowid").all(this.taskId) as Question[];
 	}
 
 	markAnnounced(id: string): void {
@@ -372,21 +532,25 @@ export class GraphStore {
 		return this.#db.query("SELECT * FROM edges WHERE from_id = ? OR to_id = ?").all(nodeId, nodeId) as GraphEdge[];
 	}
 
-	/** Planner rounds run so far for the current goal (all launches). */
+	/** Planner rounds run so far for this task (all launches). */
 	plannerRounds(): number {
-		return (this.#db.query("SELECT COUNT(*) AS n FROM runs WHERE role = 'planner'").get() as { n: number }).n;
+		return (this.#db.query("SELECT COUNT(*) AS n FROM runs WHERE goal_id = ? AND role = 'planner'").get(this.taskId) as { n: number }).n;
 	}
 
 	coldSince(): Map<string, number> {
-		const rows = this.#db.query("SELECT node_id, round FROM cold_since").all() as Array<{ node_id: string; round: number }>;
+		const rows = this.#db
+			.query("SELECT node_id, round FROM cold_since JOIN nodes ON nodes.id = node_id WHERE nodes.goal_id = ?")
+			.all(this.taskId) as Array<{ node_id: string; round: number }>;
 		return new Map(rows.map(r => [r.node_id, r.round]));
 	}
 
 	coldBlocks(): ColdBlock[] {
-		const blocks = this.#db.query("SELECT id, summary, created_at FROM cold_blocks ORDER BY created_at, rowid").all() as Array<
-			Omit<ColdBlock, "members">
-		>;
-		const members = this.#db.query("SELECT block_id, node_id FROM cold_members").all() as Array<{ block_id: string; node_id: string }>;
+		const blocks = this.#db
+			.query("SELECT id, summary, created_at FROM cold_blocks WHERE goal_id = ? ORDER BY created_at, rowid")
+			.all(this.taskId) as Array<Omit<ColdBlock, "members">>;
+		const members = this.#db
+			.query("SELECT block_id, node_id FROM cold_members JOIN cold_blocks ON cold_blocks.id = block_id WHERE cold_blocks.goal_id = ? ORDER BY cold_members.rowid")
+			.all(this.taskId) as Array<{ block_id: string; node_id: string }>;
 		return blocks.map(b => ({ ...b, members: members.filter(m => m.block_id === b.id).map(m => m.node_id) }));
 	}
 
@@ -429,7 +593,7 @@ export class GraphStore {
 
 	/** Worker runs of an intent, oldest first (an intent can run again after resume). */
 	runsForIntent(intentId: string): Run[] {
-		return this.#db.query("SELECT * FROM runs WHERE intent_id = ? ORDER BY started_at, rowid").all(intentId) as Run[];
+		return this.#db.query("SELECT * FROM runs WHERE goal_id = ? AND intent_id = ? ORDER BY started_at, rowid").all(this.taskId, intentId) as Run[];
 	}
 
 	addCommand(kind: CommandKind, intentId: string, body: string, author: string): Command {
@@ -445,7 +609,7 @@ export class GraphStore {
 	}
 
 	pendingCommands(): Command[] {
-		return this.#db.query("SELECT * FROM commands WHERE done_at IS NULL ORDER BY id").all() as Command[];
+		return this.#db.query("SELECT * FROM commands WHERE goal_id = ? AND done_at IS NULL ORDER BY id").all(this.taskId) as Command[];
 	}
 
 	finishCommand(id: number, result: string): void {
@@ -453,73 +617,78 @@ export class GraphStore {
 	}
 
 	endAllRuns(): void {
-		this.#db.query("UPDATE runs SET status = 'ended', ended_at = ? WHERE status = 'active'").run(Date.now());
+		this.#db.query("UPDATE runs SET status = 'ended', ended_at = ? WHERE goal_id = ? AND status = 'active'").run(Date.now(), this.taskId);
 	}
 
 	activeRun(token: string): Run | undefined {
 		const run = this.#db
 			.query(
-				"SELECT runs.* FROM runs JOIN goals ON goals.id = runs.goal_id WHERE runs.token = ? AND runs.status = 'active' AND runs.generation = goals.generation",
+				"SELECT runs.* FROM runs JOIN goals ON goals.id = runs.goal_id WHERE runs.token = ? AND runs.goal_id = ? AND runs.status = 'active' AND runs.generation = goals.generation",
 			)
-			.get(token) as Run | null;
+			.get(token, this.taskId) as Run | null;
 		return run ?? undefined;
 	}
 
-	/**
-	 * Mark a running goal whose owner is gone as interrupted. A goal another live process
-	 * still owns (`alive` says yes and the lease is fresh) is left alone.
-	 */
-	recoverInterrupted(alive: (pid: number) => boolean = () => false): boolean {
-		const recover = this.#db.transaction(() => {
-			const goal = this.getGoal();
-			if (goal && liveOwner(goal, alive) !== undefined) return false;
-			const goals = this.#db.query("UPDATE goals SET status = 'interrupted', updated_at = ? WHERE status = 'running'").run(Date.now());
-			const intents = this.#db.query("UPDATE nodes SET status = 'interrupted' WHERE kind = 'intent' AND status = 'running'").run();
-			const runs = this.#db.query("UPDATE runs SET status = 'ended', ended_at = ? WHERE status = 'active'").run(Date.now());
-			return goals.changes + intents.changes + runs.changes > 0;
-		});
-		return recover.immediate();
-	}
-
 	drop(): void {
-		this.#db.run("DELETE FROM goals");
-	}
-
-	close(): void {
-		this.#db.close();
+		this.#db.query("DELETE FROM goals WHERE id = ?").run(this.taskId);
 	}
 }
 
-export function openStore(dbPath: string): GraphStore {
+export function openStore(dbPath: string): ProjectStore {
 	fs.mkdirSync(path.dirname(dbPath), { recursive: true });
 	const db = new Database(dbPath, { create: true });
 	db.exec("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;");
 	db.exec(SCHEMA);
 	migrate(db);
-	return new GraphStore(db);
+	db.exec(INDEXES);
+	return new ProjectStore(db);
 }
+
+const SCHEMA_VERSION = 2;
 
 /** Bring databases written by older versions up to the current schema. */
 function migrate(db: Database): void {
-	const runColumns = db.query("PRAGMA table_info(runs)").all() as Array<{ name: string }>;
-	if (!runColumns.some(c => c.name === "agent_id")) db.exec("ALTER TABLE runs ADD COLUMN agent_id TEXT");
-	if (!runColumns.some(c => c.name === "output")) db.exec("ALTER TABLE runs ADD COLUMN output TEXT");
-	const goalColumns = db.query("PRAGMA table_info(goals)").all() as Array<{ name: string }>;
-	if (!goalColumns.some(c => c.name === "owner_pid")) db.exec("ALTER TABLE goals ADD COLUMN owner_pid INTEGER");
-	if (!goalColumns.some(c => c.name === "owner_seen_at")) db.exec("ALTER TABLE goals ADD COLUMN owner_seen_at INTEGER");
-	// The intent status CHECK gained 'stopped'; SQLite cannot alter a CHECK, so the table is rebuilt.
-	const nodes = db.query("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'nodes'").get() as { sql: string } | null;
-	if (nodes && !nodes.sql.includes("'stopped'")) {
-		db.exec("PRAGMA foreign_keys=OFF");
-		try {
-			db.transaction(() => {
-				db.exec(nodes.sql.replace(/CREATE TABLE (IF NOT EXISTS )?nodes/, "CREATE TABLE nodes_migrated").replace("'interrupted')", "'interrupted','stopped')"));
-				db.exec("INSERT INTO nodes_migrated SELECT * FROM nodes");
+	const version = () => (db.query("PRAGMA user_version").get() as { user_version: number }).user_version;
+	if (version() >= SCHEMA_VERSION) return;
+	const missing = (table: string, column: string) =>
+		!(db.query(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).some(c => c.name === column);
+	const sqlOf = (table: string) => (db.query("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?").get(table) as { sql: string }).sql;
+	// Rebuilding a table must not cascade into the rows that point at it; the pragma is ignored inside a transaction.
+	db.exec("PRAGMA foreign_keys=OFF");
+	try {
+		db.transaction(() => {
+			// Another omp process may have migrated while this one waited for the write lock.
+			if (version() >= SCHEMA_VERSION) return;
+			if (missing("runs", "agent_id")) db.exec("ALTER TABLE runs ADD COLUMN agent_id TEXT");
+			if (missing("runs", "output")) db.exec("ALTER TABLE runs ADD COLUMN output TEXT");
+			if (missing("goals", "owner_pid")) db.exec("ALTER TABLE goals ADD COLUMN owner_pid INTEGER");
+			if (missing("goals", "owner_seen_at")) db.exec("ALTER TABLE goals ADD COLUMN owner_seen_at INTEGER");
+			// Older versions held at most one goal per project, enforced by this index.
+			db.exec("DROP INDEX IF EXISTS goals_single");
+			if (missing("goals", "number")) db.exec("ALTER TABLE goals ADD COLUMN number INTEGER; UPDATE goals SET number = 1");
+			if (missing("goals", "decomposed_at")) {
+				// A finished goal stays as it ended; an unfinished one is split when it resumes.
+				db.exec("ALTER TABLE goals ADD COLUMN decomposed_at INTEGER");
+				db.exec("UPDATE goals SET decomposed_at = updated_at WHERE status IN ('achieved','blocked')");
+			}
+			// SQLite cannot alter a CHECK, so tables whose allowed values grew are rebuilt.
+			if (!sqlOf("nodes").includes("'subgoal'")) {
+				db.exec(nodesTable("nodes_migrated"));
+				db.exec(
+					"INSERT INTO nodes_migrated(id,goal_id,kind,content,status,author,created_at) SELECT id,goal_id,kind,content,status,author,created_at FROM nodes ORDER BY rowid",
+				);
 				db.exec("DROP TABLE nodes");
 				db.exec("ALTER TABLE nodes_migrated RENAME TO nodes");
-			}).immediate();
-		} finally {
-			db.exec("PRAGMA foreign_keys=ON");
-		}
+			}
+			if (!sqlOf("edges").includes("'proves'")) {
+				db.exec(edgesTable("edges_migrated"));
+				db.exec("INSERT INTO edges_migrated(goal_id,from_id,to_id,kind) SELECT goal_id,from_id,to_id,kind FROM edges ORDER BY rowid");
+				db.exec("DROP TABLE edges");
+				db.exec("ALTER TABLE edges_migrated RENAME TO edges");
+			}
+			db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+		}).immediate();
+	} finally {
+		db.exec("PRAGMA foreign_keys=ON");
 	}
 }

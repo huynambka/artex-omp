@@ -3,8 +3,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { createEngine, type DispatchRequest, type DispatchResult, type Engine, type EngineSettings } from "./engine";
-import { type GraphStore, openStore } from "./store";
-import { addHint, answerOperator, askOperator, finishIntent, requestCommand, resolveGoal, submit } from "./tools";
+import { type GraphNode, type GraphStore, openStore } from "./store";
+import { addHint, answerOperator, askOperator, blockTask, finishIntent, proveGoal, requestCommand, setGoals, submit } from "./tools";
 import type { Question } from "./store";
 
 const OK: DispatchResult = { ok: true, output: "", aborted: false };
@@ -15,9 +15,12 @@ afterEach(async () => {
 
 type Script = (req: DispatchRequest, store: GraphStore) => Promise<DispatchResult>;
 
-function setup(script: Script, settings: EngineSettings = { workers: 2, heartbeatSeconds: 600 }) {
+function setup(script: Script, settings: EngineSettings = { workers: 2, heartbeatSeconds: 600 }, goals: string[] | null = ["g"]) {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "artex-engine-"));
-	const store = openStore(path.join(dir, "graph.sqlite"));
+	const project = openStore(path.join(dir, "graph.sqlite"));
+	const store = project.createTask("main goal");
+	// Already split, so scenarios start with planner round 1; `null` leaves that to the decomposer.
+	if (goals) store.setSubgoals(goals);
 	const notes: string[] = [];
 	const calls: DispatchRequest[] = [];
 	const steered: Array<{ agentId: string; from: string; body: string }> = [];
@@ -74,10 +77,10 @@ function setup(script: Script, settings: EngineSettings = { workers: 2, heartbea
 	);
 	cleanups.push(async () => {
 		await engine.dispose();
-		store.close();
+		project.close();
 		fs.rmSync(dir, { recursive: true, force: true });
 	});
-	return { store, engine, notes, calls, steered, asks, until, poke };
+	return { project, store, engine, notes, calls, steered, asks, until, poke };
 }
 
 function waitAbort(signal: AbortSignal): Promise<DispatchResult> {
@@ -100,11 +103,12 @@ const add = (s: GraphStore, req: DispatchRequest, ...contents: string[]) => {
 	for (const content of contents) submit(s, "artex-planner", { run_token: req.runToken, kind: "intent", content });
 };
 const done = (s: GraphStore) => s.listNodes({ kind: "intent", status: "done" }).length;
-/** Resolve as achieved citing a worker fact (one is recorded when the scenario produced none). */
-const achieve = (s: GraphStore, req: DispatchRequest, summary: string) => {
+/** Prove every open goal citing a worker fact (one is recorded when the scenario produced none). */
+const achieve = (s: GraphStore, req: DispatchRequest, reason: string, goals: GraphNode[] = s.openSubgoals()) => {
 	const fact = s.listNodes({ kind: "fact" }).find(f => f.author === "worker") ?? s.addNode({ kind: "fact", author: "worker", content: "evidence" });
-	resolveGoal(s, "artex-planner", { run_token: req.runToken, status: "achieved", summary, evidence_ids: [fact.id] });
+	for (const goal of goals) proveGoal(s, "artex-planner", { run_token: req.runToken, goal_id: goal.id, evidence_ids: [fact.id], reason });
 };
+const block = (s: GraphStore, req: DispatchRequest, reason: string) => blockTask(s, "artex-planner", { run_token: req.runToken, reason });
 
 describe("engine", () => {
 	test("plans, executes intents and resolves the goal", async () => {
@@ -117,7 +121,7 @@ describe("engine", () => {
 			finishIntent(s, "artex-worker", { run_token: req.runToken, status: "done", summary: "did it" });
 			return { ok: true, output: "final words", aborted: false };
 		});
-		engine.start("build it");
+		engine.start();
 		await until(() => notes.length > 0);
 		expect(store.getGoal()?.status).toBe("achieved");
 		expect(store.listNodes({ kind: "fact" })).toHaveLength(2);
@@ -127,22 +131,16 @@ describe("engine", () => {
 		expect(store.listRuns().map(r => r.agent_id)).toEqual(calls.map(c => c.id));
 		// The worker's final reply is kept for artex_worker_output.
 		expect(store.listRuns().filter(r => r.role === "worker").map(r => r.output)).toEqual(["final words", "final words"]);
-		expect(notes.some(n => n.includes("goal achieved"))).toBe(true);
+		expect(notes.some(n => n.startsWith("ARTEX: task #1 achieved: The goal is met.\n1. g: both done"))).toBe(true);
 		// Workers get their graph context in the assignment (they cannot read the whole graph).
 		const work = calls.find(c => !planner(c))!.assignment;
 		expect(work).toContain("User hints (instructions from the user; follow them):");
 		expect(work).toContain("Nodes the planner linked to your intent:");
 	});
 
-	test("refuses a second goal", async () => {
-		const { engine } = setup(req => waitAbort(req.signal));
-		engine.start("one");
-		expect(() => engine.start("two")).toThrow(/a goal already exists/);
-	});
-
 	test("planner without intents and nothing running blocks the goal", async () => {
 		const { store, engine, until } = setup(async () => OK);
-		engine.start("nothing to do");
+		engine.start();
 		await until(() => store.getGoal()?.status !== "running");
 		expect(store.getGoal()?.status).toBe("blocked");
 	});
@@ -151,12 +149,12 @@ describe("engine", () => {
 		const { store, engine, until } = setup(async (req, s) => {
 			if (planner(req)) {
 				if (roundOf(req) === 1) add(s, req, "a");
-				else resolveGoal(s, "artex-planner", { run_token: req.runToken, status: "blocked", summary: "gave up" });
+				else block(s, req, "gave up");
 				return OK;
 			}
 			return { ok: true, output: "forgot to finish", aborted: false };
 		});
-		engine.start("g");
+		engine.start();
 		await until(() => store.getGoal()?.status !== "running");
 		expect(store.listNodes({ kind: "intent" })[0]?.status).toBe("failed");
 		const fact = store.listNodes({ kind: "fact" })[0]!;
@@ -168,12 +166,12 @@ describe("engine", () => {
 		const { store, engine, until } = setup(async (req, s) => {
 			if (planner(req)) {
 				if (roundOf(req) === 1) add(s, req, "a");
-				else resolveGoal(s, "artex-planner", { run_token: req.runToken, status: "blocked", summary: "gave up" });
+				else block(s, req, "gave up");
 				return OK;
 			}
 			return { ok: false, output: "", aborted: true };
 		});
-		engine.start("g");
+		engine.start();
 		await until(() => store.getGoal()?.status === "blocked");
 		const intent = store.listNodes({ kind: "intent" })[0]!;
 		expect(intent.status).toBe("failed");
@@ -186,7 +184,7 @@ describe("engine", () => {
 			if (planner(req)) {
 				add(s, req, "a");
 				await until(() => engine.agents().some(a => a.role === "worker"));
-				resolveGoal(s, "artex-planner", { run_token: req.runToken, status: "blocked", summary: "no way" });
+				block(s, req, "no way");
 				resolved.open();
 				await until(() => !engine.agents().some(a => a.role === "worker"));
 				return OK;
@@ -194,8 +192,8 @@ describe("engine", () => {
 			await resolved.promise;
 			return OK;
 		});
-		engine.start("g");
-		await until(() => notes.some(n => n.includes("goal blocked")));
+		engine.start();
+		await until(() => notes.some(n => n.includes("task #1 blocked")));
 		expect(store.listNodes({ kind: "intent" })[0]?.status).toBe("failed");
 	});
 
@@ -212,7 +210,7 @@ describe("engine", () => {
 			finishIntent(s, "artex-worker", { run_token: req.runToken, status: "done", summary: "w" });
 			return OK;
 		});
-		engine.start("g");
+		engine.start();
 		await until(() => engine.agents().some(a => a.role === "worker"));
 		engine.hint("wake up");
 		await until(() => notes.some(n => n.includes("model down")));
@@ -238,7 +236,7 @@ describe("engine", () => {
 			finishIntent(s, "artex-worker", { run_token: req.runToken, status: "done", summary: "w" });
 			return OK;
 		});
-		engine.start("g");
+		engine.start();
 		await until(() => roundsWhileSlowRuns > 0);
 		slow.open();
 		await until(() => store.getGoal()?.status === "achieved");
@@ -256,7 +254,7 @@ describe("engine", () => {
 			finishIntent(s, "artex-worker", { run_token: req.runToken, status: "done", summary: "w" });
 			return OK;
 		});
-		engine.start("g");
+		engine.start();
 		await until(() => calls.filter(c => !planner(c)).length === 2);
 		both.open();
 		await until(() => store.getGoal()?.status === "achieved");
@@ -277,7 +275,7 @@ describe("engine", () => {
 			finishIntent(s, "artex-worker", { run_token: req.runToken, status: "done", summary: "w" });
 			return OK;
 		});
-		engine.start("g");
+		engine.start();
 		await until(() => store.getGoal()?.status === "achieved");
 	});
 
@@ -291,7 +289,7 @@ describe("engine", () => {
 			}
 			return waitAbort(req.signal);
 		}, settings);
-		engine.start("g");
+		engine.start();
 		// Resolving the goal stops the worker that was still running.
 		await until(() => store.getGoal()?.status === "achieved" && store.listNodes({ kind: "intent" })[0]?.status === "stopped");
 		const beat = calls.find(c => planner(c) && c.assignment.includes("Woken by: heartbeat"))!;
@@ -312,7 +310,7 @@ describe("engine", () => {
 			}
 			return waitAbort(req.signal);
 		});
-		engine.start("g");
+		engine.start();
 		await until(() => engine.agents().filter(a => a.role === "worker").length === 2);
 		engine.hint("focus on c");
 		// The goal closes while both workers still run; closing it stops them.
@@ -328,13 +326,13 @@ describe("engine", () => {
 			if (planner(req)) {
 				if (roundOf(req) === 1) add(s, req, "wrong way", "queued");
 				else if (s.listNodes({ kind: "intent", status: "stopped" }).length === 2) {
-					resolveGoal(s, "artex-planner", { run_token: req.runToken, status: "blocked", summary: "all stopped" });
+					block(s, req, "all stopped");
 				}
 				return OK;
 			}
 			return waitAbort(req.signal);
 		}, settings);
-		engine.start("g");
+		engine.start();
 		await until(() => engine.agents().some(a => a.role === "worker"));
 		const [running, queued] = store.listNodes({ kind: "intent" });
 		// Cancel the queued one first: freeing the only slot would otherwise start it at once.
@@ -359,7 +357,7 @@ describe("engine", () => {
 			}
 			return waitAbort(req.signal);
 		});
-		engine.start("g");
+		engine.start();
 		await until(() => engine.agents().some(a => a.role === "worker"));
 		const intent = store.listNodes({ kind: "intent" })[0]!;
 		const worker = engine.agents().find(a => a.role === "worker")!;
@@ -395,7 +393,7 @@ describe("engine", () => {
 			finishIntent(s, "artex-worker", { run_token: req.runToken, status: "done", summary: reply });
 			return OK;
 		});
-		engine.start("g");
+		engine.start();
 		await until(() => asks.length === 1);
 		const intent = store.listNodes({ kind: "intent" })[0]!;
 		expect(asks[0]).toMatchObject({ intent_id: intent.id, question: "2FA code?" });
@@ -418,7 +416,7 @@ describe("engine", () => {
 			}
 			return waitAbort(req.signal);
 		});
-		engine.start("g");
+		engine.start();
 		await until(() => engine.agents().some(a => a.role === "worker"));
 		addHint(store, { kind: "main" }, "switch to plan B");
 		await until(() => store.getGoal()?.status === "achieved");
@@ -446,7 +444,7 @@ describe("engine", () => {
 			finishIntent(s, "artex-worker", { run_token: req.runToken, status: "done", summary: "finished" });
 			return OK;
 		});
-		engine.start("g");
+		engine.start();
 		await until(() => engine.agents().some(a => a.role === "worker"));
 		await engine.stop();
 		expect(store.getGoal()?.status).toBe("stopped");
@@ -465,36 +463,35 @@ describe("engine", () => {
 
 	test("resume rules", async () => {
 		const { store, engine, until } = setup(async () => OK);
-		expect(() => engine.resume()).toThrow(/no goal/);
-		engine.start("g");
+		expect(() => engine.resume()).toThrow(/the task is running/);
+		engine.start();
 		await until(() => store.getGoal()?.status === "blocked");
-		expect(() => engine.resume()).toThrow(/the goal has finished \(blocked\)/);
+		expect(() => engine.resume()).toThrow(/the task has finished \(blocked\); add a goal/);
 	});
 
 	test("drop while running removes everything", async () => {
 		const { store, engine, until } = setup(req => waitAbort(req.signal));
-		engine.start("g");
+		engine.start();
 		await until(() => engine.agents().length > 0);
 		await engine.drop();
 		expect(store.getGoal()).toBeUndefined();
 		expect(engine.agents()).toHaveLength(0);
-		engine.start("new goal");
-		expect(store.getGoal()?.prompt).toBe("new goal");
+		expect(() => engine.hint("x")).toThrow(/this task was deleted/);
 	});
 
 	test("dispose mid-run leaves the goal for recovery instead of resolving it", async () => {
-		const { store, engine, until } = setup(async (req, s) => {
+		const { project, store, engine, until } = setup(async (req, s) => {
 			if (planner(req)) {
 				if (roundOf(req) === 1) add(s, req, "slow");
 				return OK;
 			}
 			return waitAbort(req.signal);
 		});
-		engine.start("g");
+		engine.start();
 		await until(() => engine.agents().some(a => a.role === "worker"));
 		await engine.dispose();
 		expect(store.getGoal()?.status).toBe("running");
-		expect(store.recoverInterrupted()).toBe(true);
+		expect(project.recoverInterrupted().map(g => g.number)).toEqual([1]);
 		expect(store.getGoal()?.status).toBe("interrupted");
 		expect(store.listNodes({ kind: "intent" })[0]?.status).toBe("interrupted");
 	});
@@ -526,7 +523,7 @@ describe("engine", () => {
 			finishIntent(s, "artex-worker", { run_token: req.runToken, status: "done", summary: "w" });
 			return OK;
 		}, settings);
-		engine.start("g");
+		engine.start();
 		await until(() => gates.length === 2);
 		settings.workers = 1;
 		lowered = true;
@@ -542,9 +539,134 @@ describe("engine", () => {
 		expect(peakAfter).toBe(1);
 		expect(running).toBe(0);
 	});
+});
 
-	test("hint without goal is rejected", () => {
-		const { engine } = setup(async () => OK);
-		expect(() => engine.hint("x")).toThrow(/no goal/);
+describe("goals", () => {
+	const both: EngineSettings = { workers: 2, heartbeatSeconds: 600 };
+	const split = (s: GraphStore, req: DispatchRequest, ...goals: string[]) => setGoals(s, "artex-goals", { run_token: req.runToken, goals });
+
+	test("the main goal is split before the first planner round, which sees the goals", async () => {
+		const { store, engine, calls, until } = setup(
+			async (req, s) => {
+				if (req.role === "goals") split(s, req, "best month", "worst month");
+				else achieve(s, req, "ok");
+				return OK;
+			},
+			both,
+			null,
+		);
+		engine.start();
+		await until(() => store.getGoal()?.status === "achieved");
+		expect(calls.map(c => c.role)).toEqual(["goals", "planner"]);
+		expect(calls[0]!.assignment).toContain("Main goal:\nmain goal");
+		expect(calls[1]!.assignment).toMatch(/Main goal: main goal\nGoals:\n- #1 \[open\] \S+: best month\n- #2 \[open\] \S+: worst month/);
+		expect(calls[1]!.assignment).toContain("Round 1. Woken by: task started.");
+	});
+
+	test("a decomposer that submits nothing is asked once more, then the task stops; resume splits again", async () => {
+		let works = false;
+		const { store, engine, calls, notes, until } = setup(
+			async (req, s) => {
+				if (req.role === "goals") {
+					if (works) split(s, req, "only goal");
+				} else achieve(s, req, "ok");
+				return OK;
+			},
+			both,
+			null,
+		);
+		engine.start();
+		await until(() => notes.length > 0);
+		expect(calls.map(c => c.role)).toEqual(["goals", "goals"]);
+		expect(calls[0]!.assignment).not.toContain("You did not submit any goals");
+		expect(calls[1]!.assignment).toContain("You did not submit any goals");
+		expect(notes[0]).toContain("task #1: goal decomposition failed");
+		expect(store.getGoal()?.status).toBe("stopped");
+		expect(store.subgoals()).toEqual([]);
+		works = true;
+		engine.resume();
+		await until(() => store.getGoal()?.status === "achieved");
+		expect(calls[2]!.role).toBe("goals");
+	});
+
+	test("a decomposer that fails is not retried", async () => {
+		const { store, engine, calls, notes, until } = setup(async () => ({ ok: false, output: "", error: "model down", aborted: false }), both, null);
+		engine.start();
+		await until(() => notes.length > 0);
+		expect(calls).toHaveLength(1);
+		expect(notes[0]).toContain("model down");
+		expect(store.getGoal()?.status).toBe("stopped");
+	});
+
+	test("proving one of two goals keeps the task running; the worker is told which goal it serves", async () => {
+		const { store, engine, calls, until } = setup(
+			async (req, s) => {
+				if (planner(req)) {
+					const [first, second] = s.subgoals();
+					if (roundOf(req) === 1) {
+						achieve(s, req, "first answer", [first!]);
+						submit(s, "artex-planner", { run_token: req.runToken, kind: "intent", content: "work on two" });
+					} else achieve(s, req, "second answer", [second!]);
+					return OK;
+				}
+				expect(s.getGoal()?.status).toBe("running");
+				finishIntent(s, "artex-worker", { run_token: req.runToken, status: "done", summary: "w" });
+				return OK;
+			},
+			both,
+			["one", "two"],
+		);
+		engine.start();
+		await until(() => store.getGoal()?.status === "achieved");
+		expect(calls.find(c => c.role === "worker")!.assignment).toContain("Your intent serves goal #2: two");
+		expect(store.getGoal()?.summary).toBe("All 2 goals met.\n1. one: first answer\n2. two: second answer");
+	});
+
+	test("adding a goal to an achieved task runs it again until that goal is met too", async () => {
+		const { store, engine, calls, notes, until } = setup(async (req, s) => {
+			await Bun.sleep(1);
+			achieve(s, req, "ok");
+			return OK;
+		});
+		engine.start();
+		await until(() => notes.length === 1);
+		engine.addGoal("one more");
+		expect(store.getGoal()).toMatchObject({ status: "running", summary: null });
+		await until(() => notes.length === 2);
+		expect(calls.at(-1)!.assignment).toContain("Woken by: user added a goal: one more.");
+		expect(store.getGoal()?.status).toBe("achieved");
+		expect(store.subgoals().map(g => [g.number, g.status])).toEqual([[1, "met"], [2, "met"]]);
+	});
+
+	test("removing the last open goal achieves the task and stops its worker", async () => {
+		const { store, engine, notes, until } = setup(
+			async (req, s) => {
+				if (!planner(req)) return waitAbort(req.signal);
+				achieve(s, req, "answer", [s.subgoals()[0]!]);
+				add(s, req, "work on two");
+				return OK;
+			},
+			both,
+			["one", "two"],
+		);
+		engine.start();
+		await until(() => engine.agents().length === 1 && engine.agents()[0]!.role === "worker");
+		engine.removeGoal(2);
+		await until(() => engine.agents().length === 0);
+		expect(store.getGoal()).toMatchObject({ status: "achieved", summary: "The goal is met.\n1. one: answer" });
+		expect(store.listNodes({ kind: "intent" })[0]?.status).toBe("stopped");
+		expect(notes.at(-1)).toContain("task #1 achieved");
+	});
+
+	test("the only goal cannot be removed, and removing one never restarts a stopped task", async () => {
+		const { store, engine, calls } = setup(req => waitAbort(req.signal), both, ["one", "two"]);
+		engine.start();
+		await engine.stop();
+		expect(() => engine.removeGoal(7)).toThrow("task #1 has no goal 7");
+		expect(engine.removeGoal(1).content).toBe("one");
+		expect(store.getGoal()?.status).toBe("stopped");
+		expect(() => engine.removeGoal(2)).toThrow(/a task needs at least one goal/);
+		await Bun.sleep(30);
+		expect(calls).toHaveLength(1);
 	});
 });

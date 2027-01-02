@@ -20,7 +20,7 @@ const SECTIONS: Array<{ id: Section; label: string; icon: string; group: string 
 ];
 const ABOUT: Record<"effort" | "workers" | "heartbeat", string> = {
 	effort: "How much the model thinks before it answers. Only the levels its model accepts are listed.",
-	workers: "Workers running at the same time. A change applies whenever a worker slot frees up.",
+	workers: "Workers running at the same time in each task. A change applies whenever a worker slot frees up.",
 	heartbeat: "The planner runs when nothing else woke it for this long.",
 };
 const MODEL_COLUMNS: TspPickerColumn[] = [

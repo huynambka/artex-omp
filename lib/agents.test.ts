@@ -2,17 +2,20 @@ import { describe, expect, test } from "bun:test";
 import { bundledAgent, parseAgentMarkdown, pickAgent } from "./agents";
 
 describe("bundled prompts", () => {
-	test("planner and worker ship with the extension", () => {
+	test("planner, worker and goal decomposer ship with the extension", () => {
 		const planner = bundledAgent("planner");
 		const worker = bundledAgent("worker");
 		expect(planner.name).toBe("artex-planner");
 		expect(planner.tools).toEqual(["read", "grep", "glob", "find"]);
-		expect(planner.systemPrompt).toContain("artex_goal_resolve");
+		expect(planner.systemPrompt).toContain("artex_goal_prove");
 		expect(worker.name).toBe("artex-worker");
 		// No tools list: the worker gets omp's default toolset.
 		expect(worker.tools).toBeUndefined();
 		expect(worker.systemPrompt).toContain("artex_intent_finish");
 		expect(worker.source).toBe("bundled");
+		const goals = bundledAgent("goals");
+		expect([goals.name, goals.tools]).toEqual(["artex-goals", ["read", "glob"]]);
+		expect(goals.systemPrompt).toContain("artex_goals_set");
 	});
 
 	test("frontmatter is required", () => {

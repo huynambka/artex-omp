@@ -71,22 +71,22 @@ describe("traceSteps / renderTrace", () => {
 describe("worker tools", () => {
 	function seeded() {
 		const cwd = tmp();
-		const store = openStore(path.join(cwd, ".omp", "artex", "graph.sqlite"));
-		const goal = store.createGoal("find config");
+		const project = openStore(path.join(cwd, ".omp", "artex", "graph.sqlite"));
+		const store = project.createTask("find config");
 		const goalNode = store.goalNode()!;
 		const intent = store.addNode({ kind: "intent", author: "planner", content: "find the config", status: "done" }, [
 			{ from: goalNode.id, to: "$self", kind: "spawns" },
 		]);
 		const run = store.beginRun("worker", 0, intent.id, "ArtexWorkerX");
-		const file = transcriptFile(cwd, goal.id, "ArtexWorkerX");
+		const file = transcriptFile(cwd, store.taskId, "ArtexWorkerX");
 		fs.mkdirSync(path.dirname(file), { recursive: true });
 		fs.writeFileSync(file, session());
 		store.addNode({ kind: "fact", author: "worker", content: "Config loader is lib/config.ts:42" }, [{ from: intent.id, to: "$self", kind: "yields" }]);
-		return { cwd, store, intent, run };
+		return { cwd, project, store, intent, run };
 	}
 
 	test("output: live latest message while running, final output after, plus the intent's facts", () => {
-		const { cwd, store, intent, run } = seeded();
+		const { cwd, project, store, intent, run } = seeded();
 		const reader = new TranscriptReader();
 		const live = workerOutput(store, cwd, reader, intent.id);
 		expect(live).toContain("ArtexWorkerX · active");
@@ -95,23 +95,23 @@ describe("worker tools", () => {
 		store.endRun(run.token, "Final: lib/config.ts");
 		expect(workerOutput(store, cwd, reader, intent.id)).toContain("Final output:\nFinal: lib/config.ts");
 		expect(() => workerOutput(store, cwd, reader, "nope")).toThrow(/no intent nope/);
-		store.close();
+		project.close();
 	});
 
 	test("trace and search read the recorded transcript", () => {
-		const { cwd, store, intent } = seeded();
+		const { cwd, project, store, intent } = seeded();
 		const reader = new TranscriptReader();
 		expect(workerTrace(store, cwd, reader, intent.id, { q: "loadConfig" })).toContain("2. grep");
 		expect(workerSearch(store, cwd, reader, "lib/config.ts")).toBe(
 			[`intent ${intent.id} step 2: grep: Searching config loader [completed]`, `intent ${intent.id} step 4: said: Found it in lib/config.ts:42.`].join("\n"),
 		);
 		expect(workerSearch(store, cwd, reader, "zzz")).toContain("no worker step matches");
-		store.close();
+		project.close();
 	});
 });
 
 describe("store migration", () => {
-	test("an old database gains run output and the stopped intent status, keeping its graph", () => {
+	test("an old database becomes task #1 with its graph, and takes more tasks", () => {
 		const file = path.join(tmp(), "old.sqlite");
 		const old = new Database(file, { create: true });
 		old.exec(`
@@ -128,17 +128,26 @@ INSERT INTO goals VALUES ('g','p','running',0,NULL,1,1);
 INSERT INTO nodes VALUES ('goal','g','goal','p',NULL,'user',1), ('i1','g','intent','x','running','planner',2);
 INSERT INTO edges VALUES ('g','goal','i1','spawns');`);
 		old.close();
-		const store = openStore(file);
+		const project = openStore(file);
+		expect(project.tasks()).toMatchObject([{ id: "g", number: 1, prompt: "p", decomposed_at: null }]);
+		const store = project.task("g")!;
+		expect(store.listNodes().map(n => [n.id, n.content])).toEqual([["goal", "p"], ["i1", "x"]]);
+		expect(store.addSubgoal("added", "user")).toMatchObject({ number: 1, status: "open" });
+		expect(project.createTask("second").getGoal()?.number).toBe(2);
 		store.setIntentStatus("i1", "stopped");
 		expect(store.getNode("i1")?.status).toBe("stopped");
-		expect(store.snapshot()?.edges).toHaveLength(1);
+		expect(store.snapshot()?.edges).toHaveLength(2);
 		const run = store.beginRun("worker", 0, "i1", "W1");
 		store.endRun(run.token, "out");
 		expect(store.runsForIntent("i1")[0]?.output).toBe("out");
-		// Deleting the goal still cascades through the rebuilt table.
+		// Opening it again migrates nothing twice.
+		const again = openStore(file);
+		expect(again.tasks().map(t => t.number)).toEqual([2, 1]);
+		again.close();
+		// Deleting the task still cascades through the rebuilt table.
 		store.drop();
 		expect(store.snapshot()).toBeUndefined();
 		expect(store.listNodes()).toHaveLength(0);
-		store.close();
+		project.close();
 	});
 });

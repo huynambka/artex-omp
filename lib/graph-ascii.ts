@@ -1,6 +1,6 @@
 // The exploration graph drawn with box characters for the TUI, laid out like the web view (left to right,
 // lib/graph-layout). The whole graph is drawn once onto a cell canvas; the view shows a scrolled window of it.
-import { computeGrid, drawnEdges, visibleNodes } from "./graph-layout";
+import { computeGrid, drawnEdges, kindLabel, visibleNodes } from "./graph-layout";
 import type { GraphNode, Snapshot } from "./store";
 
 export const BOX_W = 36;
@@ -116,13 +116,14 @@ function toneOf(node: GraphNode): Tone {
 	if (status === "running") return "accent";
 	if (status === "failed") return "error";
 	if (status === "pending" || status === "interrupted" || status === "stopped") return "muted";
-	if (node.kind === "goal") return "bold";
+	if (node.kind === "goal" || node.kind === "subgoal") return "bold";
 	if (node.kind === "fact" || node.kind === "digest") return "muted";
 	return "plain";
 }
 
 function header(node: GraphNode, goalStatus: string): string {
-	if (node.kind === "goal") return `goal · ${goalStatus}`;
+	if (node.kind === "goal") return `${kindLabel(node)} · ${goalStatus}`;
+	if (node.kind === "subgoal") return `${kindLabel(node)} · ${node.status ?? "open"}`;
 	if (node.kind === "intent") return `intent · ${node.status ?? "pending"}`;
 	if (node.kind === "fact") return `fact · ${node.author}`;
 	return node.kind;
@@ -323,7 +324,7 @@ export interface GraphTabOutput {
 	pageH: number;
 }
 
-export const GRAPH_FOOTER = " ←→/hl ↑↓/jk scroll · H/L PgUp/PgDn page · g top-left · Tab agents · q/esc close";
+export const GRAPH_FOOTER = " ←→/hl ↑↓/jk scroll · H/L PgUp/PgDn page · g top-left · Tab next view · q/esc close";
 
 export function renderGraphTab(
 	input: GraphTabInput,
@@ -334,7 +335,7 @@ export function renderGraphTab(
 	const pageH = Math.max(1, height - 2);
 	const footer = fit(style.muted(GRAPH_FOOTER), width);
 	if (!input.snapshot) {
-		const rows = [fit(style.bold(" Exploration graph"), width), fit(" ARTEX: no goal. Use /artex <prompt>", width)];
+		const rows = [fit(style.bold(" Exploration graph"), width), fit(" ARTEX: this task was deleted.", width)];
 		while (rows.length < height - 1) rows.push(fit("", width));
 		return { rows: [...rows, footer].slice(0, height), scrollX: 0, scrollY: 0, pageW: width, pageH };
 	}
@@ -342,6 +343,6 @@ export function renderGraphTab(
 	const scrollX = Math.max(0, Math.min(input.scrollX, canvas.width - width));
 	const scrollY = Math.max(0, Math.min(input.scrollY, canvas.height - pageH));
 	const pos = `x ${scrollX + 1}-${Math.min(canvas.width, scrollX + width)}/${canvas.width} · y ${scrollY + 1}-${Math.min(canvas.height, scrollY + pageH)}/${canvas.height}`;
-	const title = fit(`${style.bold(" Exploration graph")}${style.muted(` · ${canvas.nodes} nodes · goal ${input.snapshot.goal.status} · ${pos}`)}`, width);
+	const title = fit(`${style.bold(" Exploration graph")}${style.muted(` · ${canvas.nodes} nodes · ${pos} · task #${input.snapshot.goal.number} ${input.snapshot.goal.status}`)}`, width);
 	return { rows: [title, ...viewport(canvas, scrollX, scrollY, width, pageH, style), footer], scrollX, scrollY, pageW: width, pageH };
 }

@@ -7,7 +7,7 @@ import { openStore } from "./store";
 
 // The views import @oh-my-pi/pi-tui, which only omp itself provides, so they are stubbed. The extension is
 // imported dynamically because a static import would load the real views before the stubs are in place.
-mock.module("./view", () => ({ showArtex: async () => {} }));
+mock.module("./view", () => ({ showTask: async () => {}, showHistory: async () => {}, confirmRemoveTask: async () => true }));
 mock.module("./native-view", () => ({ nativeShowSupported: () => false }));
 mock.module("./config-view", () => ({ showConfigHub: async () => {} }));
 const { default: artex } = await import("../extensions/artex");
@@ -66,48 +66,49 @@ function host() {
 }
 
 describe("graph database lifetime", () => {
-	test("a project without a goal gets no .omp directory from a session, a command or a tool", async () => {
+	test("a project without a task gets no .omp directory from a session, a command or a tool", async () => {
 		const { cwd } = project();
 		const { start, notices } = host();
 		const session = await start(cwd);
-		for (const args of ["", "show", "web", "stop", "resume", "drop", "hint look here", "config show"]) await session.run(args);
-		expect(notices.filter(n => n.startsWith("ARTEX: no goal"))).toHaveLength(6);
-		await expect(session.tool("artex_graph_overview")).rejects.toThrow("no active goal");
+		for (const args of ["", "show", "web", "stop", "resume", "history", "#1", "--add x", "--remove 1", "--remove-task", "hint look here", "config show"]) await session.run(args);
+		expect(notices.filter(n => n.startsWith("ARTEX: no task"))).toHaveLength(10);
+		await expect(session.tool("artex_graph_overview")).rejects.toThrow("no task");
 		expect(fs.readdirSync(cwd)).toEqual([]);
 	});
 
-	test("the first goal creates the database", async () => {
+	test("the first task creates the database", async () => {
 		const { cwd, db } = project();
-		const { start, status } = host();
+		const { start, notices, status } = host();
 		const session = await start(cwd);
 		await session.run("map the repo");
 		expect(fs.existsSync(db)).toBe(true);
-		expect(status.text).toStartWith("ARTEX ");
+		expect(status.text).toStartWith("ARTEX #1 ");
 		await session.run("drop");
+		expect(notices.at(-1)).toContain("replaced by /artex --remove-task");
+		await session.run("--remove-task 1");
 		expect(status.text).toBeUndefined();
 	});
 
-	test("a database left by an earlier process is opened at session start and its goal reported", async () => {
+	test("a database left by an earlier process is opened at session start and its task reported", async () => {
 		const { cwd, db } = project();
 		const store = openStore(db);
-		store.createGoal("left running");
+		store.createTask("left running");
 		store.close();
 		const { start, notices, status } = host();
 		await start(cwd);
-		expect(notices.join("\n")).toContain("the goal was interrupted");
+		expect(notices.join("\n")).toContain("task #1 was interrupted");
 		expect(status.text).toContain("interrupted");
 	});
 
-	test("a goal another process created after this session started is found", async () => {
+	test("a task another process created after this session started is found", async () => {
 		const { cwd, db } = project();
 		const { start, notices } = host();
 		const session = await start(cwd);
 		const other = openStore(db);
-		other.createGoal("from elsewhere");
-		other.setGoalStatus("stopped");
-		await session.run("drop");
-		expect(notices).toContain("ARTEX: goal and graph deleted.");
-		expect(other.getGoal()).toBeUndefined();
+		other.createTask("from elsewhere").setGoalStatus("stopped");
+		await session.run("--remove-task");
+		expect(notices).toContain("ARTEX: task #1 deleted.");
+		expect(other.tasks()).toEqual([]);
 		other.close();
 	});
 
@@ -115,8 +116,7 @@ describe("graph database lifetime", () => {
 		const from = project();
 		const to = project();
 		const store = openStore(from.db);
-		store.createGoal("stay here");
-		store.setGoalStatus("stopped");
+		store.createTask("stay here").setGoalStatus("stopped");
 		store.close();
 		const { start, status } = host();
 		await start(from.cwd);

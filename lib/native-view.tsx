@@ -1,14 +1,18 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
-// /artex show in Tern: the same two tabs as view.ts, described as nodes the terminal draws itself.
+// A task in Tern: the same three tabs as view.ts, described as nodes the terminal draws itself.
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { computed, type JSXNode, type KeyEvent, nativeFeature, nativeSupports, type ScrollRequest, signal } from "@oh-my-pi/pi-tui";
 import { installNativeStylesheet } from "@oh-my-pi/pi-tui/native/stylesheets";
-import { type AgentRow, agentRows, agentState, agentTask, busyMs } from "./agent-state";
-import type { Engine } from "./engine";
+import { type AgentRow, agentRows, agentState, agentTask, busyMs, roundsText } from "./agent-state";
+import { nextTab, SHOW_TABS, type ShowExit, type ShowTab } from "./agents-view";
+import { NO_GOALS } from "./goals-view";
+import { kindLabel } from "./graph-layout";
 import { NATIVE_CSS, nativeGraph } from "./native-graph";
-import type { GraphStore, Snapshot } from "./store";
+import { goalResults } from "./results";
+import type { GoalStatus, Snapshot } from "./store";
+import type { TaskManager } from "./tasks";
 import { agentTranscript, type TranscriptItem, TranscriptReader } from "./transcript";
-import { argSummary, buildSteps, capItems, type Step } from "./transcript-model";
+import { argSummary, buildSteps, capItems, roundTitle, type Step } from "./transcript-model";
 
 /** Whether the terminal draws this view itself (Tern with `el` nodes and program stylesheets). */
 export function nativeShowSupported(): boolean {
@@ -20,6 +24,14 @@ const TOOL_STATUS = { running: "running", completed: "done", failed: "error" } a
 /** Click actions of our own: Tern turns `select`/`activate` into other events. */
 const PICK = "ax-pick";
 const FOLLOW = "ax-follow";
+const ADD = "ax-add";
+const REMOVE = "ax-remove";
+
+export function statusTone(status: GoalStatus): "accent" | "success" | "error" | "warning" {
+	if (status === "running") return "accent";
+	if (status === "achieved") return "success";
+	return status === "blocked" ? "error" : "warning";
+}
 
 function StepNode(props: { step: Step; id: string }): JSXNode {
 	const { step, id } = props;
@@ -40,7 +52,7 @@ function StepNode(props: { step: Step; id: string }): JSXNode {
 			);
 		case "round":
 			return (
-				<section key={id} head={`Round ${step.round} · ${new Date(step.startedAt).toLocaleTimeString()}`}>
+				<section key={id} head={`${roundTitle(step.round)} · ${new Date(step.startedAt).toLocaleTimeString()}`}>
 					{step.woken ? <text spans={[{ t: `Woken by: ${step.woken}`, s: "muted" }]} wrap="word" /> : null}
 				</section>
 			);
@@ -71,7 +83,7 @@ function Graph(props: { snapshot: Snapshot }): JSXNode {
 					return (
 						<el key={node.id} class={`ax-node ${place} ax-${node.kind}-k ${status ?? ""}`} hovercard={{ k: "md", p: { text: node.content } }}>
 							<el key="head" class="ax-row">
-								<el key="kind" tag="span" class="ax-kind" text={node.kind} />
+								<el key="kind" tag="span" class="ax-kind" text={kindLabel(node)} />
 								<el key="id" tag="span" class="ax-id" text={`#${node.id.slice(0, 8)}`} />
 							</el>
 							<el key="text" class="ax-text" text={node.content} />
@@ -84,8 +96,55 @@ function Graph(props: { snapshot: Snapshot }): JSXNode {
 	);
 }
 
+/** A task's main goal, verdict, and goals with their results and evidence. Goals can be picked when `onPick` is given. */
+export function GoalList(props: { snapshot: Snapshot; selected?: () => number | undefined; onPick?: (goal: number) => void }): JSXNode {
+	const { snapshot, selected, onPick } = props;
+	const task = snapshot.goal;
+	const results = goalResults(snapshot);
+	return (
+		<el key="goals" class="ax-goals">
+			<section key="main" head="Main goal">
+				<md text={task.prompt} />
+			</section>
+			{task.summary ? (
+				<section key="result" head="Result">
+					<md text={task.summary} />
+				</section>
+			) : null}
+			{results.length === 0 ? (
+				<text key="none" spans={[{ t: task.decomposed_at === null ? "The main goal is not split into goals yet." : NO_GOALS, s: "muted" }]} wrap="word" />
+			) : null}
+			{results.map(({ goal, evidence }) => {
+				const number = goal.number ?? 0;
+				return (
+					<el
+						key={goal.id}
+						class={() => `ax-goalrow ${goal.status ?? ""}${onPick ? " pick" : ""}${selected?.() === number ? " sel" : ""}`}
+						{...(onPick ? { actions: { click: PICK }, onAction: () => onPick(number) } : {})}
+					>
+						<el key="head" class="ax-row">
+							<el key="dot" tag="span" class="ax-dot" />
+							<el key="number" tag="span" class="ax-num" text={`#${number}`} />
+							<el key="text" tag="span" class="ax-goaltext" text={goal.content} />
+							<badge key="status" text={goal.status ?? "open"} tone={goal.status === "met" ? "success" : undefined} />
+						</el>
+						{goal.result ? <md key="result" text={goal.result} /> : <text key="open" spans={[{ t: "Not met yet.", s: "muted" }]} />}
+						{evidence.length > 0 ? (
+							<section key="evidence" head={`Evidence · ${evidence.length}`} collapsible collapsed>
+								{evidence.map(({ fact }) => (
+									<md key={fact.id} text={fact.content} />
+								))}
+							</section>
+						) : null}
+					</el>
+				);
+			})}
+		</el>
+	);
+}
+
 /** Set `target` only when the value changed, so an idle view sends nothing to the terminal. */
-function changed<T>(initial: T) {
+export function changed<T>(initial: T) {
 	const target = signal(initial);
 	let last = JSON.stringify(initial);
 	return {
@@ -99,15 +158,18 @@ function changed<T>(initial: T) {
 	};
 }
 
-export async function showNative(ctx: ExtensionContext, store: GraphStore, engine: Engine): Promise<void> {
+export async function showNative(ctx: ExtensionContext, tasks: TaskManager, id: string, initial: ShowTab): Promise<ShowExit> {
 	installNativeStylesheet("artex", NATIVE_CSS);
 	const reader = new TranscriptReader();
-	const tab = signal("agents");
+	const store = tasks.store(id);
+	const tab = signal<ShowTab>(initial);
+	/** Number of the selected goal; undefined is the first. */
+	const pickedGoal = signal<number | undefined>(undefined);
 	/** Selected row key; undefined is the top row (running agents come first). */
 	const selected = signal<string | undefined>(undefined);
 	const follow = signal(true);
 	const scroll = signal<ScrollRequest | undefined>(undefined);
-	const state = changed({ snapshot: store.snapshot(), live: engine.agents() });
+	const state = changed({ snapshot: store?.snapshot(), live: tasks.agents(id) });
 	const items = changed<TranscriptItem[]>([]);
 
 	const rows = computed(() => {
@@ -118,8 +180,8 @@ export async function showNative(ctx: ExtensionContext, store: GraphStore, engin
 	const steps = computed(() => buildSteps(items.get()));
 
 	const refresh = () => {
-		const snapshot = store.snapshot();
-		state.set({ snapshot, live: engine.agents() });
+		const snapshot = store?.snapshot();
+		state.set({ snapshot, live: tasks.agents(id) });
 		const row = current();
 		items.set(snapshot && row ? capItems(agentTranscript(ctx.cwd, snapshot.goal.id, row.key, row.runs, reader)) : []);
 	};
@@ -133,6 +195,15 @@ export async function showNative(ctx: ExtensionContext, store: GraphStore, engin
 		const all = rows();
 		const at = all.findIndex(r => r.key === current()?.key);
 		pick(all[Math.max(0, Math.min(all.length - 1, at + by))]?.key);
+	};
+	const goals = computed(() => (state.get().snapshot?.nodes ?? []).filter(n => n.kind === "subgoal").map(n => n.number ?? 0));
+	const currentGoal = () => {
+		const picked = pickedGoal();
+		return picked !== undefined && goals().includes(picked) ? picked : goals()[0];
+	};
+	const stepGoal = (by: number) => {
+		const all = goals();
+		pickedGoal.set(all[Math.max(0, Math.min(all.length - 1, all.indexOf(currentGoal() ?? 0) + by))]);
 	};
 	const scrollBy = (by: ScrollRequest["by"]) => {
 		follow.set(by === "end");
@@ -177,7 +248,7 @@ export async function showNative(ctx: ExtensionContext, store: GraphStore, engin
 						const status = agentState(row);
 						return [
 							<el key="head" class="ax-bar">
-								<el key="name" tag="span" class="ax-goal" text={row.role === "planner" ? `Planner · ${row.runs.length} rounds` : (row.run.agent_id ?? "Worker")} />
+								<el key="name" tag="span" class="ax-goal" text={row.role === "planner" ? `Planner · ${roundsText(row)}` : (row.run.agent_id ?? "Worker")} />
 								<badge key="status" text={status} tone={status === "running" ? "accent" : status === "failed" ? "error" : status === "done" ? "success" : "warning"} />
 								<button key="follow" text="Follow" size="sm" on={follow} actions={{ click: FOLLOW }} onAction={() => (follow() ? follow.set(false) : scrollBy("end"))} />
 							</el>,
@@ -197,21 +268,72 @@ export async function showNative(ctx: ExtensionContext, store: GraphStore, engin
 		);
 	};
 
-	const onKey = (key: KeyEvent, done: () => void): boolean => {
+	const goalsTab = (snapshot: Snapshot, done: (exit: ShowExit) => void): JSXNode => (
+		<el key="goals-tab" class="ax-main">
+			<el key="actions" class="ax-bar">
+				<button key="add" text="Add goal" size="sm" actions={{ click: ADD }} onAction={() => done({ act: "add" })} />
+				{goals().length > 0 ? (
+					<button
+						key="remove"
+						text="Remove"
+						size="sm"
+						variant="danger"
+						actions={{ click: REMOVE }}
+						onAction={() => {
+							const goal = currentGoal();
+							if (goal !== undefined) done({ act: "remove", goal });
+						}}
+					/>
+				) : null}
+			</el>
+			<GoalList snapshot={snapshot} selected={currentGoal} onPick={goal => pickedGoal.set(goal)} />
+			<el key="end" scroll={scroll} />
+		</el>
+	);
+
+	const onKey = (key: KeyEvent, done: (exit: ShowExit) => void): boolean => {
 		if (key.kind === "release") return false;
 		switch (key.id) {
 			case "escape":
 			case "q":
 			case "ctrl+c":
-				done();
+				done({ act: "close" });
 				return true;
 			case "tab":
-				tab.set(tab() === "agents" ? "graph" : "agents");
+				tab.set(nextTab(tab()));
 				return true;
 			case "1":
 			case "2":
-				tab.set(key.id === "1" ? "agents" : "graph");
+			case "3":
+				tab.set(SHOW_TABS[Number(key.id) - 1] as ShowTab);
 				return true;
+		}
+		if (tab() === "goals") {
+			const goal = currentGoal();
+			switch (key.id) {
+				case "up":
+				case "k":
+					stepGoal(-1);
+					return true;
+				case "down":
+				case "j":
+					stepGoal(1);
+					return true;
+				case "a":
+					done({ act: "add" });
+					return true;
+				case "x":
+				case "delete":
+					if (goal !== undefined) done({ act: "remove", goal });
+					return true;
+				case "pageUp":
+					scrollBy("page-up");
+					return true;
+				case "pageDown":
+					scrollBy("page-down");
+					return true;
+			}
+			return false;
 		}
 		if (tab() !== "agents") return false;
 		switch (key.id) {
@@ -242,29 +364,35 @@ export async function showNative(ctx: ExtensionContext, store: GraphStore, engin
 	refresh();
 	const timer = ctx.setInterval(refresh, 1000);
 	try {
-		await ctx.ui.custom<undefined>(
+		return await ctx.ui.custom<ShowExit>(
 			(_ui, _theme, _keys, done) => (
-				<el class="ax" onKey={key => onKey(key, () => done(undefined))}>
+				<el class="ax" onKey={key => onKey(key, done)}>
 					<el key="bar" class="ax-bar">
 						<tabs
 							key="tabs"
 							variant="segmented"
 							items={[
+								{ id: "goals", label: "Goals" },
 								{ id: "agents", label: "Agents" },
 								{ id: "graph", label: "Graph" },
 							]}
 							active={tab}
-							onSelect={id => tab.set(id)}
+							onSelect={picked => tab.set(picked as ShowTab)}
 						/>
-						<el key="goal" tag="span" class="ax-goal" text={() => state.get().snapshot?.goal.prompt ?? "ARTEX: no goal. Use /artex <prompt>"} />
+						<el key="goal" tag="span" class="ax-goal" text={() => {
+								const task = state.get().snapshot?.goal;
+								return task ? `#${task.number} · ${task.prompt}` : "ARTEX: this task was deleted.";
+							}}
+						/>
 						{() => {
 							const status = state.get().snapshot?.goal.status;
-							return status ? <badge key="status" text={status} tone={status === "running" ? "accent" : status === "achieved" ? "success" : "warning"} /> : null;
+							return status ? <badge key="status" text={status} tone={statusTone(status)} /> : null;
 						}}
 					</el>
 					{() => {
 						const { snapshot } = state.get();
 						if (!snapshot) return null;
+						if (tab() === "goals") return goalsTab(snapshot, done);
 						return tab() === "graph" ? <Graph snapshot={snapshot} /> : agentsTab();
 					}}
 				</el>

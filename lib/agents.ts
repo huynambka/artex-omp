@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { Role } from "./store";
+import type { AgentKind } from "./store";
 
 /** Agent definition handed to omp's runSubprocess (the shape omp's agent discovery produces). */
 export interface AgentSpec {
@@ -14,7 +14,7 @@ export interface AgentSpec {
 
 export const PROMPTS_DIR = path.join(import.meta.dir, "..", "prompts");
 
-export function agentName(role: Role): string {
+export function agentName(role: AgentKind): string {
 	return `artex-${role}`;
 }
 
@@ -42,7 +42,7 @@ export function parseAgentMarkdown(text: string, filePath?: string): AgentSpec {
 }
 
 /** The prompt that ships with the extension. */
-export function bundledAgent(role: Role, dir = PROMPTS_DIR): AgentSpec {
+export function bundledAgent(role: AgentKind, dir = PROMPTS_DIR): AgentSpec {
 	const file = path.join(dir, `${agentName(role)}.md`);
 	return parseAgentMarkdown(fs.readFileSync(file, "utf8"), file);
 }
@@ -55,7 +55,7 @@ function isNamedAgent(value: unknown): value is { name: string; source?: string 
  * A user's own `artex-<role>` agent (project `.omp/agents/` or user `~/.omp/agent/agents/`) overrides the bundled
  * prompt; otherwise the bundled one is used.
  */
-export function pickAgent(discovered: unknown[], role: Role, fallback: () => AgentSpec): unknown {
+export function pickAgent(discovered: unknown[], role: AgentKind, fallback: () => AgentSpec): unknown {
 	const name = agentName(role);
 	const custom = discovered.find(a => isNamedAgent(a) && a.name === name && (a.source === "project" || a.source === "user"));
 	return custom ?? fallback();

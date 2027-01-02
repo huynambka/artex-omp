@@ -1,15 +1,18 @@
 // Exploration graph layout shared by the web view and the TUI graph tab.
 import type { EdgeKind, GraphNode, Snapshot } from "./store";
 
+/** `proves` (fact → goal) would run against the reading order; a goal's evidence is listed with the goal instead. */
+export type DrawnKind = Exclude<EdgeKind, "proves">;
+
 export interface DrawnEdge {
 	id: string;
 	source: string;
 	target: string;
-	kind: EdgeKind;
+	kind: DrawnKind;
 }
 
 /**
- * Edges in reading order (cause → effect), so layers run origin → goal → intent → fact → next intent.
+ * Edges in reading order (cause → effect), so layers run origin → main goal → goal → intent → fact → next intent.
  * Stored `derived_from` points from the new intent back to its evidence and `summarizes` from the digest to
  * the goal; both are drawn the other way round.
  */
@@ -19,6 +22,7 @@ export function drawnEdges(snapshot: Snapshot, visible: Set<string>): DrawnEdge[
 	// An intent derived from evidence is drawn on its chain; its goal→intent spawns edge would only cross the canvas.
 	const chained = new Set(snapshot.edges.filter(e => e.kind === "derived_from" && visible.has(e.to_id)).map(e => e.from_id));
 	for (const e of snapshot.edges) {
+		if (e.kind === "proves") continue;
 		if (e.kind === "spawns" && chained.has(e.to_id)) continue;
 		const reversed = e.kind === "derived_from" || e.kind === "summarizes";
 		const source = reversed ? e.to_id : e.from_id;
@@ -30,6 +34,12 @@ export function drawnEdges(snapshot: Snapshot, visible: Set<string>): DrawnEdge[
 		out.push({ id, source, target, kind: e.kind });
 	}
 	return out;
+}
+
+/** What a node is called on screen. */
+export function kindLabel(node: GraphNode): string {
+	if (node.kind === "goal") return "main goal";
+	return node.kind === "subgoal" ? `goal #${node.number}` : node.kind;
 }
 
 /** Only the newest digest is shown; older ones are superseded (ARTEX drops superseded digests too). */

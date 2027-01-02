@@ -3,7 +3,7 @@ import { agentRows, agentTask, busyMs, PLANNER_KEY } from "./agent-state";
 import { agentState, renderShow, type ShowInput } from "./agents-view";
 import type { Goal, Run } from "./store";
 import type { TranscriptItem } from "./transcript";
-import { buildSteps, mergeRounds } from "./transcript-model";
+import { buildSteps, mergeRounds, roundTitle } from "./transcript-model";
 
 const style = {
 	accent: (s: string) => s,
@@ -14,13 +14,13 @@ const style = {
 };
 const fit = (s: string, w: number) => (s.length > w ? s.slice(0, w) : s.padEnd(w));
 
-const goal: Goal = { id: "g", prompt: "count files", status: "running", generation: 0, summary: null, created_at: 0, updated_at: 0 };
+const goal: Goal = { id: "g", number: 1, decomposed_at: 0, owner_pid: null, owner_seen_at: null, prompt: "count files", status: "running", generation: 0, summary: null, created_at: 0, updated_at: 0 };
 
 function run(token: string, role: Run["role"], start: number, end: number | null, agentId: string, intentId: string | null = null): Run {
 	return { token, goal_id: "g", generation: 0, role, intent_id: intentId, agent_id: agentId, status: end === null ? "active" : "ended", started_at: start, ended_at: end, output: null };
 }
 
-const intent = (id: string, content: string, status: "done" | "failed" | "running") => ({ id, goal_id: "g", kind: "intent" as const, content, status, author: "planner" as const, created_at: 0 });
+const intent = (id: string, content: string, status: "done" | "failed" | "running") => ({ id, goal_id: "g", kind: "intent" as const, content, status, author: "planner" as const, created_at: 0, number: null, result: null });
 
 // Two planner rounds (0-5s, 20-23s), a failed worker (5-10s) and a running worker (since 8s).
 const runs = [
@@ -42,6 +42,17 @@ describe("agentRows", () => {
 		expect(agents.map(agentState)).toEqual(["running", "done", "failed"]);
 	});
 
+	test("splitting the main goal is not counted as a planning round and heads the transcript as its own step", () => {
+		const split = { ...run("g0", "planner", 0, 1000, "ArtexGoalsabcG0N1") };
+		const [planner] = agentRows([split, run("p1", "planner", 1000, 2000, "ArtexPlannerabcG0N2")], [], []);
+		expect(agentTask(planner!)).toStartWith("1 round ·");
+		const merged = mergeRounds([
+			{ decomposition: true, startedAt: 0, endedAt: 1000, items: [] },
+			{ decomposition: false, startedAt: 1000, endedAt: 2000, items: [] },
+		]);
+		expect(merged.map(i => i.kind === "round" && roundTitle(i.round))).toEqual(["Goal decomposition", "Round 1"]);
+	});
+
 	test("the planner row is running while any round is active", () => {
 		const live = agentRows([...runs, run("p3", "planner", 30_000, null, "ArtexPlannerN5")], intents, []);
 		expect(live[0]?.key).toBe(PLANNER_KEY);
@@ -56,12 +67,12 @@ describe("merged planner transcript", () => {
 			{ kind: "text", text: `planned ${n}` },
 		];
 		const merged = mergeRounds([
-			{ startedAt: 0, endedAt: 5000, items: round(1, "goal started") },
-			{ startedAt: 20_000, endedAt: null, items: round(1, "worker finished: intent x (done); heartbeat") },
+			{ decomposition: false, startedAt: 0, endedAt: 5000, items: round(1, "goal started") },
+			{ decomposition: false, startedAt: 20_000, endedAt: null, items: round(1, "worker finished: intent x (done); heartbeat") },
 		]);
 		expect(merged.map(i => i.kind)).toEqual(["round", "text", "round", "text"]);
 		expect(merged[2]).toMatchObject({ kind: "round", round: 2, woken: "worker finished: intent x (done); heartbeat", endedAt: null });
-		const ids = mergeRounds([{ startedAt: 0, endedAt: 1, items: round(1, "worker finished: intent 272620fc-9214-48e5-8411-50e80c875382 (done)") }]);
+		const ids = mergeRounds([{ decomposition: false, startedAt: 0, endedAt: 1, items: round(1, "worker finished: intent 272620fc-9214-48e5-8411-50e80c875382 (done)") }]);
 		expect(ids[0]).toMatchObject({ woken: "worker finished: intent 272620fc (done)" });
 		const { assignment, steps } = buildSteps(merged);
 		expect(assignment).toBeNull();
@@ -116,8 +127,8 @@ describe("renderShow", () => {
 		expect(past.page).toBeGreaterThan(0);
 	});
 
-	test("no goal and no agents have their own messages", () => {
-		expect(renderShow(input({ goal: undefined }), style, fit).rows.join("\n")).toContain("no goal");
+	test("a deleted task and no agents have their own messages", () => {
+		expect(renderShow(input({ goal: undefined }), style, fit).rows.join("\n")).toContain("this task was deleted");
 		expect(renderShow(input({ agents: [], transcript: [] }), style, fit).rows.join("\n")).toContain("No agents have run yet");
 	});
 });

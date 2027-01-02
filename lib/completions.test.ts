@@ -1,15 +1,26 @@
 import { describe, expect, test } from "bun:test";
 import { artexCompletions } from "./completions";
+import type { TaskSummary } from "./store";
 
 const models = () => ["anthropic/claude-opus-5-5", "anthropic/claude-sonnet-5-5", "opencode-go/deepseek-v4.1-flash"];
-const labels = (prefix: string) => artexCompletions(prefix, models)?.map(i => i.label) ?? null;
-const values = (prefix: string) => artexCompletions(prefix, models)?.map(i => i.value) ?? null;
+const task = (number: number, status: string, prompt: string) => ({ number, status, prompt }) as TaskSummary;
+const tasks = () => [task(12, "running", "map the repo"), task(1, "achieved", "count files")];
+const labels = (prefix: string) => artexCompletions(prefix, models, tasks)?.map(i => i.label) ?? null;
+const values = (prefix: string) => artexCompletions(prefix, models, tasks)?.map(i => i.value) ?? null;
 
 describe("/artex completions", () => {
 	test("subcommands, filtered by what is typed", () => {
-		expect(labels("")).toEqual(["show", "web", "config", "hint", "stop", "resume", "drop"]);
+		expect(labels("")).toEqual(["show", "history", "web", "config", "hint", "stop", "resume", "--add", "--remove", "--remove-task"]);
 		expect(labels("s")).toEqual(["show", "stop"]);
 		expect(values("con")).toEqual(["config "]);
+	});
+
+	test("tasks by number, then the commands that take one", () => {
+		expect(values("#")).toEqual(["#12 ", "#1 "]);
+		expect(values("#1")).toEqual(["#12 ", "#1 "]);
+		expect(values("#12 re")).toEqual(["#12 resume "]);
+		expect(labels("#12 ")).not.toContain("history");
+		expect(values("--remove-task ")).toEqual(["--remove-task 12", "--remove-task 1"]);
 	});
 
 	test("config subcommands, roles, fields and values keep the earlier words", () => {

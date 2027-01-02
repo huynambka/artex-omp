@@ -1,4 +1,4 @@
-import { type AgentRow, type AgentState, agentState, agentTask, busyMs, endedAt, startedAt } from "./agent-state";
+import { type AgentRow, type AgentState, agentState, agentTask, busyMs, endedAt, roundsText, startedAt } from "./agent-state";
 import type { Goal } from "./store";
 import { type TranscriptItem, type TranscriptStyle, transcriptLines, wrap } from "./transcript";
 
@@ -31,18 +31,23 @@ export interface ShowOutput {
 	page: number;
 }
 
-const FOOTER = " ↑↓/jk agent · PgUp/PgDn transcript · G follow · Tab graph · q/esc close";
+const FOOTER = " ↑↓/jk agent · PgUp/PgDn transcript · G follow · Tab next view · q/esc close";
 
-export type ShowTab = "agents" | "graph";
+export const SHOW_TABS = ["goals", "agents", "graph"] as const;
+export type ShowTab = (typeof SHOW_TABS)[number];
 
-const TABS: Array<[ShowTab, string]> = [
-	["agents", "1 Agents"],
-	["graph", "2 Graph"],
-];
+export function nextTab(tab: ShowTab): ShowTab {
+	return SHOW_TABS[(SHOW_TABS.indexOf(tab) + 1) % SHOW_TABS.length] as ShowTab;
+}
+
+/** How a task view ended; adding and removing goals use omp's own dialogs, which need the view closed. */
+export type ShowExit = { act: "close" } | { act: "add" } | { act: "remove"; goal: number };
+
+const TAB_LABEL: Record<ShowTab, string> = { goals: "1 Goals", agents: "2 Agents", graph: "3 Graph" };
 
 /** Top row of /artex show: the tabs, the active one highlighted. */
 export function renderTabBar(active: ShowTab, width: number, style: ShowStyle, fit: Fit): string {
-	const tabs = TABS.map(([tab, label]) => (tab === active ? style.select(` ${label} `) : style.muted(` ${label} `))).join(" ");
+	const tabs = SHOW_TABS.map(tab => (tab === active ? style.select : style.muted)(` ${TAB_LABEL[tab]} `)).join(" ");
 	return fit(` ${tabs}  ${style.muted("Tab switch")}`, width);
 }
 
@@ -71,7 +76,7 @@ function detailLines(row: AgentRow, width: number, style: ShowStyle, now: number
 	const end = endedAt(row);
 	const lines = [
 		style.bold(`${ROLE[row.role]} details`),
-		`${style.muted("id     ")}${row.role === "planner" ? `${row.runs.length} round${row.runs.length === 1 ? "" : "s"} · now ${row.run.agent_id ?? "?"}` : (row.run.agent_id ?? "(not recorded)")}`,
+		`${style.muted("id     ")}${row.role === "planner" ? `${roundsText(row)} · now ${row.run.agent_id ?? "?"}` : (row.run.agent_id ?? "(not recorded)")}`,
 		`${style.muted("status ")}${paintState(state, state, style)} · busy ${seconds(busyMs(row, now))}`,
 		`${style.muted("start  ")}${new Date(startedAt(row)).toLocaleTimeString()}${end !== null ? ` · ended ${new Date(end).toLocaleTimeString()}` : ""}`,
 	];
@@ -90,7 +95,7 @@ export function renderShow(input: ShowInput, style: ShowStyle, fit: Fit): ShowOu
 		return { rows: rows.slice(0, height), scroll, page };
 	};
 	if (!input.goal) {
-		rows.push(fit(style.bold(" ARTEX"), width), fit(" ARTEX: no goal. Use /artex <prompt>", width));
+		rows.push(fit(style.bold(" ARTEX"), width), fit(" ARTEX: this task was deleted.", width));
 		return done(0, 0);
 	}
 
@@ -131,7 +136,7 @@ export function renderShow(input: ShowInput, style: ShowStyle, fit: Fit): ShowOu
 	const pageH = bodyH - 1;
 	const maxScroll = Math.max(0, lines.length - pageH);
 	const scroll = input.follow ? maxScroll : Math.max(0, Math.min(input.scroll, maxScroll));
-	const name = selected ? (selected.role === "planner" ? `Planner · ${selected.runs.length} rounds` : (selected.run.agent_id ?? "Worker")) : "";
+	const name = selected ? (selected.role === "planner" ? `Planner · ${roundsText(selected)}` : (selected.run.agent_id ?? "Worker")) : "";
 	const title = selected ? ` Transcript · ${name}${input.follow ? " · follow" : ` · ${scroll + 1}/${lines.length}`}` : " Transcript";
 	const right = [style.bold(title)];
 	if (selected && lines.length === 0) {
@@ -139,7 +144,7 @@ export function renderShow(input: ShowInput, style: ShowStyle, fit: Fit): ShowOu
 	}
 	right.push(...lines.slice(scroll, scroll + pageH).map(l => ` ${l}`));
 
-	rows.push(fit(style.bold(` ARTEX · ${oneLine(input.goal.prompt)}`), leftW) + sep + fit(style.muted(` goal ${input.goal.status}`), rightW));
+	rows.push(fit(style.bold(` #${input.goal.number} · ${oneLine(input.goal.prompt)}`), leftW) + sep + fit(style.muted(` task ${input.goal.status}`), rightW));
 	for (let i = 0; i < bodyH - 1; i++) rows.push(fit(left[i] ?? "", leftW) + sep + fit(right[i] ?? "", rightW));
 	return done(pageH, scroll);
 }

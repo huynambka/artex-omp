@@ -1,6 +1,6 @@
 import { type Edge, MarkerType, type Node, Position } from "@xyflow/react";
-import { computeGrid, drawnEdges, visibleNodes } from "../../lib/graph-layout";
-import type { EdgeKind, GraphNode, Snapshot } from "../../lib/store";
+import { computeGrid, type DrawnKind, drawnEdges, visibleNodes } from "../../lib/graph-layout";
+import type { GraphNode, Snapshot } from "../../lib/store";
 
 /** Same grid as ARTEX's exploration graph: one column per layer, read left to right. */
 export const NODE_W = 240;
@@ -14,7 +14,7 @@ export interface GraphNodeData extends Record<string, unknown> {
 
 export type FlowNode = Node<GraphNodeData, "artex">;
 
-export const REL_LABEL: Record<EdgeKind, string> = {
+export const REL_LABEL: Record<DrawnKind, string> = {
 	spawns: "spawns",
 	yields: "yields",
 	derived_from: "intent chain",
@@ -100,6 +100,7 @@ export function statusTone(status: string | null | undefined): BadgeTone | undef
 			return "info";
 		case "done":
 		case "achieved":
+		case "met":
 			return "success";
 		case "stopped":
 		case "interrupted":
@@ -108,6 +109,7 @@ export function statusTone(status: string | null | undefined): BadgeTone | undef
 		case "blocked":
 			return "destructive";
 		case "pending":
+		case "open":
 			return "outline";
 		default:
 			return undefined;

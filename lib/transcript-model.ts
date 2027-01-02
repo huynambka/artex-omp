@@ -122,22 +122,30 @@ export function buildSteps(items: TranscriptItem[]): { assignment: string | null
 }
 
 export interface RoundSource {
+	/** The goal decomposer's run, which comes before round 1. */
+	decomposition: boolean;
 	startedAt: number;
 	endedAt: number | null;
 	items: TranscriptItem[];
 }
 
+/** Heading of a planner round; 0 is the split of the main goal into goals. */
+export function roundTitle(round: number): string {
+	return round === 0 ? "Goal decomposition" : `Round ${round}`;
+}
+
 /** One transcript for the planner, like ARTEX's single planner agent: each round's assignment becomes a round header. */
 export function mergeRounds(rounds: RoundSource[]): TranscriptItem[] {
 	const out: TranscriptItem[] = [];
-	rounds.forEach((r, i) => {
+	let count = 0;
+	for (const r of rounds) {
 		const first = r.items.findIndex(item => item.kind === "user");
 		const assignment = first >= 0 ? (r.items[first] as { text: string }).text : "";
 		// Full intent ids are noise in a header; the first 8 characters identify them.
 		const woken = (/Woken by: (.*?)\.?$/m.exec(assignment)?.[1] ?? "").replace(/\b([0-9a-f]{8})-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/g, "$1");
-		out.push({ kind: "round", round: i + 1, startedAt: r.startedAt, endedAt: r.endedAt, woken, assignment });
+		out.push({ kind: "round", round: r.decomposition ? 0 : ++count, startedAt: r.startedAt, endedAt: r.endedAt, woken, assignment });
 		for (let j = 0; j < r.items.length; j++) if (j !== first) out.push(r.items[j] as TranscriptItem);
-	});
+	}
 	return out;
 }
 

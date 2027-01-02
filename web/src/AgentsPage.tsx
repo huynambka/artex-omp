@@ -1,6 +1,6 @@
 import { ArrowDown } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { type AgentRow, agentRows, agentState, agentTask, busyMs } from "../../lib/agent-state";
+import { type AgentRow, agentRows, agentState, agentTask, busyMs, roundsText } from "../../lib/agent-state";
 import type { TranscriptItem } from "../../lib/transcript-model";
 import type { TranscriptPayload, WebPayload } from "../../lib/web";
 import { AgentTimeline, duration } from "./transcript/AgentTimeline";
@@ -13,7 +13,7 @@ type Load = { state: "loading" } | { state: "error"; message: string } | { state
 const ROLE = { planner: "Planner", worker: "Worker" } as const;
 
 /** The selected row's transcript (the merged rounds for the planner), fetched again whenever the server pushes a change. */
-function useTranscript(token: string, agentId: string | null, version: unknown): { load: Load; retry: () => void } {
+function useTranscript(token: string, task: string, agentId: string | null, version: unknown): { load: Load; retry: () => void } {
 	const [load, setLoad] = useState<Load>({ state: "loading" });
 	const [attempt, setAttempt] = useState(0);
 	const shown = useRef<string | null>(null);
@@ -22,9 +22,9 @@ function useTranscript(token: string, agentId: string | null, version: unknown):
 		if (shown.current !== agentId) setLoad({ state: "loading" });
 		const controller = new AbortController();
 		const timer = setTimeout(() => {
-			fetch(`/api/transcript?token=${encodeURIComponent(token)}&agent=${encodeURIComponent(agentId)}`, { signal: controller.signal })
+			fetch(`/api/transcript?token=${encodeURIComponent(token)}&task=${encodeURIComponent(task)}&agent=${encodeURIComponent(agentId)}`, { signal: controller.signal })
 				.then(async res => {
-					if (!res.ok) throw new Error(res.status === 404 ? "This agent is not part of the current goal." : `Server answered ${res.status}.`);
+					if (!res.ok) throw new Error(res.status === 404 ? "This agent is not part of this task." : `Server answered ${res.status}.`);
 					const body = (await res.json()) as TranscriptPayload;
 					shown.current = agentId;
 					setLoad({ state: "ready", items: body.items });
@@ -38,7 +38,7 @@ function useTranscript(token: string, agentId: string | null, version: unknown):
 			clearTimeout(timer);
 			controller.abort();
 		};
-	}, [token, agentId, version, attempt]);
+	}, [token, task, agentId, version, attempt]);
 	return { load, retry: () => setAttempt(a => a + 1) };
 }
 
@@ -63,9 +63,7 @@ function AgentItem({ row, selected, onSelect, now }: { row: AgentRow; selected: 
 					</span>
 					<span className="agent-role">{ROLE[row.role]}</span>
 					{row.role === "planner" ? (
-						<span className="badge badge-outline tabular">
-							{row.runs.length} {row.runs.length === 1 ? "round" : "rounds"}
-						</span>
+						<span className="badge badge-outline tabular">{roundsText(row)}</span>
 					) : (
 						<span className="mono truncate muted" title={row.key}>
 							{row.key.replace(/^ArtexWorker/, "")}
@@ -76,7 +74,7 @@ function AgentItem({ row, selected, onSelect, now }: { row: AgentRow; selected: 
 					</span>
 				</span>
 				<span className={row.role === "planner" ? "agent-task muted" : "agent-task"}>
-					{row.role === "planner" ? "Plans intents and judges the goal" : agentTask(row)}
+					{row.role === "planner" ? "Plans intents and judges the goals" : agentTask(row)}
 				</span>
 				{running && row.live && <span className="agent-live truncate">{row.live.lastLine}</span>}
 			</button>
@@ -85,7 +83,7 @@ function AgentItem({ row, selected, onSelect, now }: { row: AgentRow; selected: 
 }
 
 function AgentList({ rows, selected, onSelect, now }: { rows: AgentRow[]; selected: string | null; onSelect: (key: string) => void; now: number }) {
-	if (rows.length === 0) return <p className="muted agent-empty">No agents yet. The planner starts as soon as the goal runs.</p>;
+	if (rows.length === 0) return <p className="muted agent-empty">No agents yet. The planner starts as soon as the task runs.</p>;
 	const running = rows.filter(r => agentState(r) === "running");
 	const finished = rows.filter(r => agentState(r) !== "running");
 	const group = (title: string, items: AgentRow[]) =>
@@ -109,7 +107,7 @@ function AgentList({ rows, selected, onSelect, now }: { rows: AgentRow[]; select
 	);
 }
 
-export function AgentsPage({ token, payload, selected, onSelect }: { token: string; payload: WebPayload; selected: string | null; onSelect: (id: string) => void }) {
+export function AgentsPage({ token, task, payload, selected, onSelect }: { token: string; task: string; payload: WebPayload; selected: string | null; onSelect: (id: string) => void }) {
 	const snapshot = payload.snapshot;
 	const rows = useMemo(
 		() => (snapshot ? agentRows(snapshot.runs, snapshot.nodes.filter(n => n.kind === "intent"), payload.agents) : []),
@@ -120,7 +118,7 @@ export function AgentsPage({ token, payload, selected, onSelect }: { token: stri
 	const current = rows.find(r => r.key === selected) ?? rows[0];
 	const currentId = current?.key ?? null;
 	const recorded = current !== undefined && (current.role === "planner" || current.run.agent_id !== null);
-	const { load, retry } = useTranscript(token, recorded ? currentId : null, payload);
+	const { load, retry } = useTranscript(token, task, recorded ? currentId : null, payload);
 
 	const scroller = useRef<HTMLDivElement>(null);
 	const [atEnd, setAtEnd] = useState(true);

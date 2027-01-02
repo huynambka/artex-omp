@@ -14,9 +14,11 @@ function snap(): Snapshot {
 		status,
 		author: "planner" as const,
 		created_at: at,
+		number: null,
+		result: null,
 	});
 	return {
-		goal: { id: "g", prompt: "p", status: "running", generation: 0, summary: null, created_at: 0, updated_at: 0 },
+		goal: { id: "g", number: 1, decomposed_at: 0, owner_pid: null, owner_seen_at: null, prompt: "p", status: "running", generation: 0, summary: null, created_at: 0, updated_at: 0 },
 		nodes: [
 			node("goal", "goal"),
 			node("i1", "intent", "done", 1),
@@ -49,6 +51,17 @@ describe("toFlow (left to right, like ARTEX)", () => {
 		expect(x("f1")).toBe(3 * COL_W);
 		// i2 derives from f1, so it sits one column after its evidence.
 		expect(x("i2")).toBe(4 * COL_W);
+	});
+
+	test("a goal sits between the main goal and its intent, and its evidence edge is not drawn", () => {
+		const s = snap();
+		s.nodes.push({ ...s.nodes[0]!, id: "s1", kind: "subgoal", status: "met", number: 1, result: "42" });
+		s.edges = s.edges.map(e => (e.to_id === "i1" ? { ...e, from_id: "s1" } : e));
+		s.edges.push({ goal_id: "g", from_id: "goal", to_id: "s1", kind: "spawns" }, { goal_id: "g", from_id: "f1", to_id: "s1", kind: "proves" });
+		const { nodes, edges } = toFlow(s);
+		const x = (id: string) => nodes.find(n => n.id === id)!.position.x;
+		expect([x("goal"), x("s1"), x("i1"), x("f1")]).toEqual([1, 2, 3, 4].map(c => c * COL_W));
+		expect(edges.some(e => e.source === "f1" && e.target === "s1")).toBe(false);
 	});
 
 	test("only the newest digest is drawn, after the goal", () => {
@@ -113,6 +126,8 @@ describe("treeOrder", () => {
 test("status tones follow the house rules", () => {
 	expect(statusTone("running")).toBe("info");
 	expect(statusTone("achieved")).toBe("success");
+	expect(statusTone("met")).toBe("success");
+	expect(statusTone("open")).toBe("outline");
 	expect(statusTone("interrupted")).toBe("warning");
 	expect(statusTone("blocked")).toBe("destructive");
 	expect(statusTone("pending")).toBe("outline");

@@ -12,22 +12,27 @@ import {
 	ReactFlowProvider,
 	useReactFlow,
 } from "@xyflow/react";
-import { Bot, Compass, FlaskConical, Layers, Lightbulb, type LucideIcon, Target } from "lucide-react";
+import { Bot, Compass, FlaskConical, History, Layers, Lightbulb, ListChecks, type LucideIcon, Target } from "lucide-react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { AgentView } from "../../lib/engine";
+import { kindLabel } from "../../lib/graph-layout";
 import type { GraphNode, Snapshot } from "../../lib/store";
 import type { WebPayload } from "../../lib/web";
 import { AgentsPage } from "./AgentsPage";
-import { type FlowNode, REL_LABEL, statusTone, toFlow, treeOrder } from "./graph";
-import { agentsPath, graphPath, parseRoute, type Route } from "./paths";
+import { Badge } from "./Badge";
+import { GoalsPage } from "./GoalsPage";
+import { type FlowNode, REL_LABEL, toFlow, treeOrder } from "./graph";
+import { agentsPath, goalsPath, graphPath, parseRoute, type Route, tasksPath } from "./paths";
+import { TasksPage } from "./TasksPage";
 
-type Load = { state: "loading" } | { state: "error"; message: string } | { state: "ready"; payload: WebPayload };
+type Load = { state: "loading" } | { state: "error"; message: string } | { state: "ready"; task: string | null; payload: WebPayload };
 type Connection = "live" | "reconnecting";
 
 const token = new URLSearchParams(location.search).get("token") ?? "";
-const api = (route: "state" | "events") => `/api/${route}?token=${encodeURIComponent(token)}`;
+const eventsUrl = (task: string | null) => `/api/events?token=${encodeURIComponent(token)}${task === null ? "" : `&task=${encodeURIComponent(task)}`}`;
 
-function useArtexState(): { load: Load; connection: Connection; retry: () => void } {
+/** Live state of the project's tasks and of the task on screen. */
+function useArtexState(task: string | null): { load: Load; connection: Connection; retry: () => void } {
 	const [load, setLoad] = useState<Load>({ state: "loading" });
 	const [connection, setConnection] = useState<Connection>("live");
 	const [attempt, setAttempt] = useState(0);
@@ -38,12 +43,12 @@ function useArtexState(): { load: Load; connection: Connection; retry: () => voi
 			return;
 		}
 		setLoad({ state: "loading" });
-		const source = new EventSource(api("events"));
+		const source = new EventSource(eventsUrl(task));
 		let loaded = false;
 		source.onmessage = ev => {
 			loaded = true;
 			setConnection("live");
-			setLoad({ state: "ready", payload: JSON.parse(ev.data) as WebPayload });
+			setLoad({ state: "ready", task, payload: JSON.parse(ev.data) as WebPayload });
 		};
 		source.onerror = () => {
 			if (loaded) {
@@ -54,24 +59,16 @@ function useArtexState(): { load: Load; connection: Connection; retry: () => voi
 			setLoad({ state: "error", message: "Could not reach the ARTEX server. It stops when the omp session ends." });
 		};
 		return () => source.close();
-	}, [attempt]);
+	}, [attempt, task]);
 
-	return { load, connection, retry: () => setAttempt(a => a + 1) };
-}
-
-function Badge({ status, dot = false }: { status: string | null | undefined; dot?: boolean }) {
-	const tone = statusTone(status);
-	if (!tone || !status) return null;
-	return (
-		<span className={`badge badge-${tone}`}>
-			{dot && <span className="dot" />}
-			{status}
-		</span>
-	);
+	// Until the new stream answers, the state still held belongs to the previous task.
+	const current: Load = load.state === "ready" && load.task !== task ? { state: "loading" } : load;
+	return { load: current, connection, retry: () => setAttempt(a => a + 1) };
 }
 
 const KIND: Record<GraphNode["kind"], { label: string; icon: LucideIcon }> = {
-	goal: { label: "Goal", icon: Target },
+	goal: { label: "Main goal", icon: Target },
+	subgoal: { label: "Goal", icon: ListChecks },
 	intent: { label: "Intent", icon: Compass },
 	fact: { label: "Fact", icon: FlaskConical },
 	hint: { label: "Hint", icon: Lightbulb },
@@ -92,7 +89,7 @@ function NodeCard({ node, live }: { node: GraphNode; live: boolean }) {
 		<>
 			<span className="node-head">
 				<KindTile kind={node.kind} />
-				<span className="node-title">{KIND[node.kind].label}</span>
+				<span className="node-title kind-label">{kindLabel(node)}</span>
 				{live && <span className="live-ping" title="Running" />}
 			</span>
 			<span className="node-text">{node.content}</span>
@@ -264,7 +261,7 @@ function GoalCard({ snapshot }: { snapshot: Snapshot }) {
 	return (
 		<section className="card" aria-labelledby="goal-title">
 			<div className="card-header" id="goal-title">
-				Goal <Badge status={snapshot.goal.status} />
+				Main goal <Badge status={snapshot.goal.status} />
 			</div>
 			<div className="card-body">
 				<p className="prose">{snapshot.goal.prompt}</p>
@@ -306,7 +303,7 @@ function SelectedCard({ snapshot, node }: { snapshot: Snapshot; node?: GraphNode
 	return (
 		<section className="card">
 			<div className="card-header">
-				<span style={{ textTransform: "capitalize" }}>{node.kind}</span> <Badge status={node.status} />
+				<span className="kind-label">{kindLabel(node)}</span> <Badge status={node.status} />
 			</div>
 			<div className="card-body">
 				<dl className="facts">
@@ -320,10 +317,11 @@ function SelectedCard({ snapshot, node }: { snapshot: Snapshot; node?: GraphNode
 					<dd>{new Date(node.created_at).toLocaleTimeString()}</dd>
 				</dl>
 				<p className="prose">{node.content}</p>
+				{node.result && <p className="prose muted">{node.result}</p>}
 				{snapshot.runs
 					.filter(r => r.intent_id === node.id && r.agent_id)
 					.map(r => (
-						<a key={r.token} className="btn btn-link" href={agentsPath(r.agent_id)}>
+						<a key={r.token} className="btn btn-link" href={agentsPath(snapshot.goal.id, r.agent_id)}>
 							Open transcript · <span className="mono">{r.agent_id}</span>
 						</a>
 					))}
@@ -346,7 +344,7 @@ function SelectedCard({ snapshot, node }: { snapshot: Snapshot; node?: GraphNode
 	);
 }
 
-function AgentsCard({ agents }: { agents: AgentView[] }) {
+function AgentsCard({ task, agents }: { task: string; agents: AgentView[] }) {
 	const now = useNow(1000);
 	return (
 		<section className="card">
@@ -362,7 +360,7 @@ function AgentsCard({ agents }: { agents: AgentView[] }) {
 							<li key={a.id}>
 								<span className="row">
 									<span className="badge badge-info">{a.role}</span>
-									<a className="mono truncate link" title={a.id} href={agentsPath(a.id)}>
+									<a className="mono truncate link" title={a.id} href={agentsPath(task, a.id)}>
 										{a.id}
 									</a>
 									<span className="muted" style={{ marginLeft: "auto", fontVariantNumeric: "tabular-nums" }}>
@@ -442,9 +440,12 @@ function useRoute(): Route {
 	return route;
 }
 
+const PAGE: Record<Route["page"], string> = { tasks: "Tasks", goals: "Goals", graph: "Exploration graph", agents: "Agents" };
+
 function Page() {
-	const { load, connection, retry } = useArtexState();
 	const route = useRoute();
+	const task = route.page === "tasks" ? null : route.task;
+	const { load, connection, retry } = useArtexState(task);
 	const [selectedId, setSelectedId] = useState<string>();
 	const [follow, setFollow] = useState(true);
 	const [dark, toggleDark] = useDarkMode();
@@ -453,7 +454,12 @@ function Page() {
 	const selected = snapshot?.nodes.find(n => n.id === selectedId);
 
 	useEffect(() => {
-		document.title = snapshot ? `ARTEX · ${snapshot.goal.status}` : "ARTEX";
+		setSelectedId(undefined);
+		setFollow(true);
+	}, [task]);
+
+	useEffect(() => {
+		document.title = snapshot ? `ARTEX #${snapshot.goal.number} · ${snapshot.goal.status}` : "ARTEX";
 	}, [snapshot]);
 
 	let body: React.ReactNode;
@@ -462,7 +468,7 @@ function Page() {
 		body = (
 			<div className="state">
 				<div className="alert" role="alert">
-					<strong>Graph unavailable</strong>
+					<strong>ARTEX unavailable</strong>
 					<span>{load.message}</span>
 					{token && (
 						<button type="button" className="btn" onClick={retry}>
@@ -472,17 +478,30 @@ function Page() {
 				</div>
 			</div>
 		);
+	else if (route.page === "tasks") body = <TasksPage tasks={load.payload.tasks} />;
 	else if (!snapshot)
 		body = (
 			<div className="state">
-				<h2>No goal yet</h2>
+				<h2>This task was deleted.</h2>
 				<p>
-					Run <span className="mono">/artex &lt;prompt&gt;</span> in omp. The graph appears here as soon as the planner adds intents.
+					<a className="link" href={tasksPath()}>
+						All tasks
+					</a>
 				</p>
 			</div>
 		);
+	else if (route.page === "goals") body = <GoalsPage snapshot={snapshot} />;
 	else if (route.page === "agents")
-		body = <AgentsPage token={token} payload={load.payload} selected={route.agent} onSelect={id => (location.hash = agentsPath(id))} />;
+		body = (
+			<AgentsPage
+				key={route.task}
+				token={token}
+				task={route.task}
+				payload={load.payload}
+				selected={route.agent}
+				onSelect={id => (location.hash = agentsPath(route.task, id))}
+			/>
+		);
 	else
 		body = (
 			<div className="body">
@@ -501,10 +520,21 @@ function Page() {
 				<aside className="side" aria-label="Details">
 					<GoalCard snapshot={snapshot} />
 					<SelectedCard snapshot={snapshot} node={selected} />
-					<AgentsCard agents={load.payload.agents} />
+					<AgentsCard task={snapshot.goal.id} agents={load.payload.agents} />
 				</aside>
 			</div>
 		);
+
+	const rail = [
+		{ page: "tasks", label: PAGE.tasks, href: tasksPath(), icon: <History size={16} /> },
+		...(task === null
+			? []
+			: [
+					{ page: "goals", label: PAGE.goals, href: goalsPath(task), icon: <ListChecks size={16} /> },
+					{ page: "graph", label: PAGE.graph, href: graphPath(task), icon: <GraphIcon /> },
+					{ page: "agents", label: PAGE.agents, href: agentsPath(task), icon: <Bot size={16} /> },
+				]),
+	];
 
 	return (
 		<div className="shell">
@@ -512,12 +542,11 @@ function Page() {
 				<div className="brand" aria-hidden="true">
 					A
 				</div>
-				<a className="icon-button" href={graphPath()} aria-current={route.page === "graph" ? "page" : undefined} aria-label="Exploration graph" title="Exploration graph">
-					<GraphIcon />
-				</a>
-				<a className="icon-button" href={agentsPath()} aria-current={route.page === "agents" ? "page" : undefined} aria-label="Agents" title="Agents">
-					<Bot size={16} />
-				</a>
+				{rail.map(({ page, label, href, icon }) => (
+					<a key={page} className="icon-button" href={href} aria-current={route.page === page ? "page" : undefined} aria-label={label} title={label}>
+						{icon}
+					</a>
+				))}
 				<div className="rail-spacer" />
 				<button type="button" className="icon-button" aria-label="Toggle theme" title="Toggle theme" onClick={toggleDark}>
 					<ThemeIcon dark={dark} />
@@ -526,9 +555,27 @@ function Page() {
 			<main className="content">
 				<header className="topbar">
 					<nav className="breadcrumb" aria-label="Breadcrumb">
-						<span className="muted">ARTEX</span>
-						<span className="sep">/</span>
-						<span className="truncate">{route.page === "agents" ? "Agents" : "Exploration graph"}</span>
+						<span className="muted crumb-root">ARTEX</span>
+						<span className="sep crumb-root">/</span>
+						{task === null ? (
+							<span>{PAGE.tasks}</span>
+						) : (
+							<>
+								<a className="link" href={tasksPath()}>
+									{PAGE.tasks}
+								</a>
+								{snapshot && (
+									<>
+										<span className="sep">/</span>
+										<a className="link tabular" href={goalsPath(task)}>
+											#{snapshot.goal.number}
+										</a>
+									</>
+								)}
+								<span className="sep">/</span>
+								<span className="truncate">{PAGE[route.page]}</span>
+							</>
+						)}
 						{route.page === "agents" && route.agent && (
 							<>
 								<span className="sep">/</span>

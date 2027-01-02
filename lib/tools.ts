@@ -1,35 +1,44 @@
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import {
+	type AgentKind,
 	ArtexError,
 	type CommandKind,
+	type Goal,
 	type Question,
 	type GraphNode,
 	type GraphStore,
-	type IntentStatus,
 	MAX_INTENTS_PER_ROUND,
 	type NewEdge,
 	type NodeKind,
+	type NodeStatus,
+	type ProjectStore,
 	type Role,
 	type Run,
 } from "./store";
 import { downstream } from "./coldgraph";
+import { goalResults, goalSummary } from "./results";
+import { pickTask, taskLines } from "./tasks";
 import { clip } from "./worker-context";
 import { TranscriptReader, transcriptFile } from "./transcript";
 import { lastMessage, matches, renderTrace, type TraceQuery, traceSteps } from "./worker-trace";
 
-export const NODE_KINDS = ["goal", "intent", "fact", "hint", "digest"] as const;
-export const INTENT_STATUSES = ["pending", "running", "done", "failed", "interrupted", "stopped"] as const;
+export const NODE_KINDS = ["goal", "subgoal", "intent", "fact", "hint", "digest"] as const;
+export const NODE_STATUSES = ["pending", "running", "done", "failed", "interrupted", "stopped", "open", "met"] as const;
 const SUBMIT_KINDS = ["intent", "fact", "digest"] as const;
 const ALLOWED: Record<Role, readonly NodeKind[]> = { planner: ["intent", "digest"], worker: ["fact"] };
 const MAX_CONTENT = 4000;
+const MAX_GOALS = 20;
 
-export function roleOf(agentName: string | undefined): Role | "other" {
+export function roleOf(agentName: string | undefined): AgentKind | "other" {
 	if (agentName === "artex-planner") return "planner";
 	if (agentName === "artex-worker") return "worker";
+	if (agentName === "artex-goals") return "goals";
 	return "other";
 }
 
-export type CallerRole = "main" | Role | "other";
+const ROLE_NAME: Record<AgentKind, string> = { planner: "planner", worker: "worker", goals: "goal decomposer" };
+
+export type CallerRole = "main" | AgentKind | "other";
 
 export function callerRole(caller: Caller | undefined): CallerRole {
 	return caller?.kind === "main" ? "main" : roleOf(caller?.name);
@@ -52,7 +61,9 @@ export const TOOL_ACCESS: Readonly<Record<string, readonly CallerRole[]>> = {
 	artex_worker_trace: ["main", "planner", "worker"],
 	artex_worker_search: ["main", "planner", "worker"],
 	artex_graph_submit: ["planner", "worker"],
-	artex_goal_resolve: ["planner"],
+	artex_goals_set: ["goals"],
+	artex_goal_prove: ["planner"],
+	artex_task_block: ["planner"],
 	artex_intent_finish: ["worker"],
 	artex_ask_operator: ["worker"],
 	artex_work_kill: ["main", "planner"],
@@ -68,7 +79,7 @@ export function mayUse(tool: string, caller: Caller | undefined): boolean {
 export function assertToolAccess(tool: string, caller: Caller | undefined): void {
 	if (mayUse(tool, caller)) return;
 	const role = callerRole(caller);
-	const who = role === "other" ? `agent ${caller?.name ?? "unknown"}` : `the ${role === "main" ? "main session" : role}`;
+	const who = role === "other" ? `agent ${caller?.name ?? "unknown"}` : `the ${role === "main" ? "main session" : ROLE_NAME[role]}`;
 	throw new ArtexError(`${tool} is not available to ${who}`);
 }
 
@@ -85,15 +96,18 @@ function latestDigest(store: GraphStore): GraphNode | undefined {
 	return store.listNodes({ kind: "digest" }).at(-1);
 }
 
-function requireRun(store: GraphStore, agentName: string | undefined, token: string, role: Role): Run {
+function requireRun(store: GraphStore, agentName: string | undefined, token: string, role: AgentKind): Run {
 	const run = store.activeRun(token);
 	if (!run) throw new ArtexError("run is no longer valid");
 	const actual = roleOf(agentName);
-	if (actual !== role || run.role !== role) {
-		throw new ArtexError(`only the ${role} may use this tool (agent: ${agentName ?? "unknown"})`);
+	// The decomposer's run is stored as a planner run.
+	if (actual !== role || run.role !== (role === "goals" ? "planner" : role)) {
+		throw new ArtexError(`only the ${ROLE_NAME[role]} may use this tool (agent: ${agentName ?? "unknown"})`);
 	}
 	return run;
 }
+
+const DELETED = "ARTEX: this task was deleted.";
 
 /** Cold blocks shown in full in the overview; older ones are listed by id only. */
 const OVERVIEW_BLOCKS = 20;
@@ -106,21 +120,29 @@ function foldedMap(store: GraphStore): Map<string, string> {
 
 export function overview(store: GraphStore): string {
 	const snap = store.snapshot();
-	if (!snap) return "ARTEX: no active goal.";
+	if (!snap) return DELETED;
 	const counts = new Map<string, number>();
 	for (const n of snap.nodes) {
 		const key = n.status ? `${n.kind}:${n.status}` : n.kind;
 		counts.set(key, (counts.get(key) ?? 0) + 1);
 	}
+	const goals = goalResults(snap);
 	const folded = foldedMap(store);
 	const blocks = store.coldBlocks();
 	const shownBlocks = blocks.slice(-OVERVIEW_BLOCKS);
 	const olderBlocks = blocks.slice(0, -OVERVIEW_BLOCKS);
 	const lines = [
-		`Goal [${snap.goal.status}]: ${snap.goal.prompt}`,
+		`Task #${snap.goal.number} [${snap.goal.status}]: ${snap.goal.prompt}`,
 		...(snap.goal.summary ? [`Summary: ${snap.goal.summary}`] : []),
 		`Counts: ${[...counts].map(([k, v]) => `${k}=${v}`).join(", ")}`,
 		`Active runs: ${activeRuns(snap.runs)}`,
+		"",
+		"Goals:",
+		...goals.map(({ goal, evidence }) => {
+			const proof = goal.status === "met" ? ` — ${clip(goal.result ?? "", 500)} (evidence: ${evidence.map(e => e.fact.id).join(", ")})` : "";
+			return `- #${goal.number} [${goal.status}] ${goal.id}: ${goal.content}${proof}`;
+		}),
+		...(goals.length ? [] : ["- (none)"]),
 		"",
 		`Intents${folded.size ? " (settled work no live intent depends on is folded into cold blocks below)" : ""}:`,
 		...snap.nodes.filter(n => n.kind === "intent" && !folded.has(n.id)).map(n => `- [${n.status}] ${n.id}: ${clip(n.content, 300)}`),
@@ -153,7 +175,7 @@ function activeRuns(runs: Run[]): string {
 
 export interface QueryParams {
 	kind?: NodeKind;
-	status?: IntentStatus;
+	status?: NodeStatus;
 	/** Case-insensitive substring of the content. */
 	q?: string;
 	/** Page cursor: only nodes older than this node id. */
@@ -163,7 +185,7 @@ export interface QueryParams {
 
 /** ARTEX list_facts generalized: newest first, filterable, paged with `before`. */
 export function query(store: GraphStore, params: QueryParams): string {
-	if (!store.getGoal()) return "ARTEX: no active goal.";
+	if (!store.getGoal()) return DELETED;
 	const limit = Math.min(Math.max(params.limit ?? 20, 1), 200);
 	const needle = params.q?.trim().toLowerCase();
 	let nodes = store.listNodes({ kind: params.kind, status: params.status }).reverse();
@@ -188,12 +210,13 @@ const RELATION: Record<string, [up: string, down: string]> = {
 	derived_from: ["derived from", "led to"],
 	informs: ["informed by", "informs"],
 	summarizes: ["summarized by", "summarizes"],
+	proves: ["proven by", "proves"],
 };
 
 /** ARTEX node_detail + get_intent_context: one node in full, with what it came from and what came of it. */
 export function nodeDetail(store: GraphStore, id: string): string {
 	const node = store.getNode(id);
-	if (!node || node.goal_id !== store.getGoal()?.id) throw new ArtexError(`no node ${id} in the current goal`);
+	if (!node) throw new ArtexError(`no node ${id} in this task`);
 	const line = (n: GraphNode | undefined, fallback: string) => (n ? `${n.kind}${n.status ? ` [${n.status}]` : ""} ${n.id}: ${clip(n.content, 200)}` : fallback);
 	const up: string[] = [];
 	const down: string[] = [];
@@ -205,10 +228,11 @@ export function nodeDetail(store: GraphStore, id: string): string {
 	}
 	const block = store.coldBlocks().find(b => b.members.includes(id));
 	const lines = [
-		`${node.kind} ${node.id}${node.status ? ` [${node.status}]` : ""} · by ${node.author} · ${new Date(node.created_at).toISOString()}`,
+		`${node.kind}${node.number === null ? "" : ` #${node.number}`} ${node.id}${node.status ? ` [${node.status}]` : ""} · by ${node.author} · ${new Date(node.created_at).toISOString()}`,
 		...(block ? [`In cold block ${block.id}.`] : []),
 		"",
 		node.content,
+		...(node.result ? ["", `Result: ${node.result}`] : []),
 		"",
 		"Upstream:",
 		...(up.length ? up : ["- (none)"]),
@@ -239,20 +263,33 @@ export function normalizeDirection(text: string): string {
 const IN_FLIGHT: ReadonlySet<string> = new Set(["pending", "running", "interrupted"]);
 
 export function digest(store: GraphStore): string {
-	if (!store.getGoal()) return "ARTEX: no active goal.";
+	if (!store.getGoal()) return DELETED;
 	const nodes = store.listNodes();
 	return `${latestDigest(store)?.content ?? "(no digest)"}\n\nnodes=${nodes.length} facts=${nodes.filter(n => n.kind === "fact").length}`;
+}
+
+/** The open goal an intent is for: named, or the only one left. */
+function servedGoal(store: GraphStore, goalId: string | undefined): GraphNode {
+	const open = store.openSubgoals();
+	if (open.length === 0) throw new ArtexError("every goal of this task is met");
+	if (goalId) {
+		const goal = open.find(g => g.id === goalId);
+		if (!goal) throw new ArtexError(`goal_id ${goalId} is not an open goal of this task`);
+		return goal;
+	}
+	if (open.length > 1) throw new ArtexError(`goal_id is required: name the open goal this intent serves (${open.map(g => g.id).join(", ")})`);
+	return open[0] as GraphNode;
 }
 
 export function submit(
 	store: GraphStore,
 	agentName: string | undefined,
-	params: { run_token: string; kind: string; content: string; derived_from?: string[] },
+	params: { run_token: string; kind: string; content: string; derived_from?: string[]; goal_id?: string },
 ): string {
 	const run = store.activeRun(params.run_token);
 	if (!run) throw new ArtexError("run is no longer valid");
 	const role = roleOf(agentName);
-	if (role === "other" || run.role !== role) {
+	if (role === "other" || role === "goals" || run.role !== role) {
 		throw new ArtexError(`agent ${agentName ?? "unknown"} may not write to the graph`);
 	}
 	if (params.kind === "hint") throw new ArtexError("hints are written by the user only");
@@ -261,8 +298,10 @@ export function submit(
 	const content = params.content.trim();
 	if (!content || content.length > MAX_CONTENT) throw new ArtexError(`content must be 1..${MAX_CONTENT} characters`);
 	const goalNode = store.goalNode();
-	if (!goalNode) throw new ArtexError("no goal.");
+	if (!goalNode) throw new ArtexError("this task was deleted.");
+	let serves = goalNode.id;
 	if (kind === "intent") {
+		serves = servedGoal(store, params.goal_id).id;
 		// One planner round adds at most MAX_INTENTS_PER_ROUND intents (rounds never overlap).
 		const added = store.listNodes({ kind: "intent" }).filter(n => n.author === "planner" && n.created_at >= run.started_at).length;
 		if (added >= MAX_INTENTS_PER_ROUND) {
@@ -274,11 +313,11 @@ export function submit(
 		if (twin) throw new ArtexError(`duplicate of in-flight intent ${twin.id} [${twin.status}]; it is already queued or running, do not add it again`);
 	}
 	const edges: NewEdge[] = [];
-	if (kind === "intent") edges.push({ from: goalNode.id, to: "$self", kind: "spawns" });
+	if (kind === "intent") edges.push({ from: serves, to: "$self", kind: "spawns" });
 	if (kind === "digest") edges.push({ from: "$self", to: goalNode.id, kind: "summarizes" });
 	if (kind === "fact" && run.intent_id) edges.push({ from: run.intent_id, to: "$self", kind: "yields" });
 	for (const id of params.derived_from ?? []) {
-		if (store.getNode(id)?.goal_id !== run.goal_id) throw new ArtexError(`invalid derived_from: ${id}`);
+		if (!store.getNode(id)) throw new ArtexError(`invalid derived_from: ${id}`);
 		edges.push({ from: "$self", to: id, kind: "derived_from" });
 	}
 	const node = store.addNode({ kind, content, author: role, status: kind === "intent" ? "pending" : undefined }, edges);
@@ -299,43 +338,77 @@ export function finishIntent(
 	return `ok: intent ${run.intent_id} ${params.status}`;
 }
 
+/** ARTEX set_goals: the decomposer's only output. Repeats of a goal the task already has are dropped. */
+export function setGoals(store: GraphStore, agentName: string | undefined, params: { run_token: string; goals: string[] }): string {
+	requireRun(store, agentName, params.run_token, "goals");
+	if (store.getGoal()?.decomposed_at !== null) throw new ArtexError("the goals were already submitted");
+	const texts = params.goals.map(g => g.trim()).filter(Boolean);
+	if (texts.length === 0) throw new ArtexError("goals must contain at least one non-empty goal");
+	const seen = new Set(store.subgoals().map(g => normalizeDirection(g.content)));
+	const fresh = texts.filter(text => {
+		const key = normalizeDirection(text);
+		if (seen.has(key)) return false;
+		seen.add(key);
+		return true;
+	});
+	const added = store.setSubgoals(fresh);
+	return [`ok: ${added.length} goals`, ...added.map(g => `- #${g.number} ${g.id}: ${clip(g.content, 200)}`)].join("\n");
+}
+
 /**
- * ARTEX prove_goal: "achieved" must cite facts as evidence. Engine notes ([failed]/[stopped]) and facts the
- * worker marked `Confidence: inferred` cannot be the only evidence.
+ * ARTEX prove_goal: a goal is met only by facts cited as evidence. Engine notes ([failed]/[stopped]) and facts the
+ * worker marked `Confidence: inferred` cannot be the only evidence. Meeting the last open goal achieves the task.
  */
-export function resolveGoal(
+export function proveGoal(
 	store: GraphStore,
 	agentName: string | undefined,
-	params: { run_token: string; status: "achieved" | "blocked"; summary: string; evidence_ids?: string[] },
+	params: { run_token: string; goal_id: string; evidence_ids: string[]; reason: string },
 ): string {
-	const run = requireRun(store, agentName, params.run_token, "planner");
-	const ids = [...new Set(params.evidence_ids ?? [])];
+	requireRun(store, agentName, params.run_token, "planner");
+	const goal = store.getNode(params.goal_id);
+	if (goal?.kind !== "subgoal") throw new ArtexError(`no goal ${params.goal_id} in this task`);
+	if (goal.status !== "open") throw new ArtexError(`goal ${goal.id} is already met`);
+	const reason = params.reason.trim();
+	if (!reason) throw new ArtexError("reason is required");
+	const ids = [...new Set(params.evidence_ids)];
 	const evidence = ids.map(id => {
 		const node = store.getNode(id);
-		if (!node || node.goal_id !== run.goal_id || node.kind !== "fact") throw new ArtexError(`evidence ${id} is not a fact of this goal`);
+		if (node?.kind !== "fact") throw new ArtexError(`evidence ${id} is not a fact of this task`);
 		return node;
 	});
-	if (params.status === "achieved") {
-		if (evidence.length === 0) throw new ArtexError("achieved needs evidence_ids: the facts that prove the goal");
-		const solid = evidence.filter(f => f.author === "worker" && !/confidence:\s*inferred/i.test(f.content));
-		if (solid.length === 0) {
-			throw new ArtexError("evidence must include at least one observed worker fact (not an engine note or an inferred fact)");
-		}
+	if (evidence.length === 0) throw new ArtexError("evidence_ids is required: the facts that prove the goal");
+	if (!evidence.some(f => f.author === "worker" && !/confidence:\s*inferred/i.test(f.content))) {
+		throw new ArtexError("evidence must include at least one observed worker fact (not an engine note or an inferred fact)");
 	}
-	const summary = params.summary.trim() + (ids.length ? `\nEvidence: ${ids.join(", ")}` : "");
-	store.setGoalStatus(params.status, summary);
-	return `ok: goal ${params.status}`;
+	store.proveSubgoal(goal.id, reason, ids);
+	const open = store.openSubgoals().length;
+	if (open > 0) return `ok: goal #${goal.number} met; ${open} still open`;
+	store.setGoalStatus("achieved", goalSummary(store.subgoals()));
+	return `ok: goal #${goal.number} met; every goal is met, the task is achieved`;
+}
+
+/** The planner gives up on the goals still open; goals already met stay met. */
+export function blockTask(store: GraphStore, agentName: string | undefined, params: { run_token: string; reason: string }): string {
+	requireRun(store, agentName, params.run_token, "planner");
+	const status = store.getGoal()?.status;
+	if (status !== "running") throw new ArtexError(`the task is ${status}`);
+	const reason = params.reason.trim();
+	if (!reason) throw new ArtexError("reason is required");
+	store.setGoalStatus("blocked", reason);
+	return "ok: task blocked";
 }
 
 /** The calling agent as the tools see it: omp's `ctx.agent`. */
 export interface Caller {
+	/** For a subagent, the id it was launched with: `runs.agent_id`. */
+	id?: string;
 	kind?: string;
 	name?: string;
 }
 
 function intentOf(store: GraphStore, intentId: string): GraphNode {
 	const node = store.getNode(intentId);
-	if (!node || node.kind !== "intent" || node.goal_id !== store.getGoal()?.id) throw new ArtexError(`no intent ${intentId} in the current goal`);
+	if (node?.kind !== "intent") throw new ArtexError(`no intent ${intentId} in this task`);
 	return node;
 }
 
@@ -367,16 +440,14 @@ export function workerTrace(store: GraphStore, cwd: string, reader: TranscriptRe
 	return renderTrace(traceSteps(reader.read(transcriptFile(cwd, run.goal_id, run.agent_id))), query);
 }
 
-/** ARTEX search_all_worker_traces: matching step summaries across every worker run of the goal. */
+/** ARTEX search_all_worker_traces: matching step summaries across every worker run of the task. */
 export function workerSearch(store: GraphStore, cwd: string, reader: TranscriptReader, q: string, limit = 100): string {
-	const goal = store.getGoal();
-	if (!goal) return "ARTEX: no active goal.";
 	const needle = q.trim();
 	if (!needle) throw new ArtexError("q is required");
 	const hits: string[] = [];
 	for (const run of store.listRuns()) {
 		if (run.role !== "worker" || !run.agent_id || !run.intent_id) continue;
-		for (const step of traceSteps(reader.read(transcriptFile(cwd, goal.id, run.agent_id)))) {
+		for (const step of traceSteps(reader.read(transcriptFile(cwd, run.goal_id, run.agent_id)))) {
 			if (matches(step, needle)) hits.push(`intent ${run.intent_id} step ${step.id}: ${step.summary}`);
 		}
 	}
@@ -406,7 +477,7 @@ export async function requestCommand(
 		requireRun(store, caller.name, params.run_token, "planner");
 		author = "planner";
 	} else throw new ArtexError(`only the planner or the main session may ${kind} work (agent: ${caller.name ?? "unknown"})`);
-	if (store.getGoal()?.status !== "running") throw new ArtexError(`the goal is ${store.getGoal()?.status ?? "missing"}; nothing is running`);
+	if (store.getGoal()?.status !== "running") throw new ArtexError(`the task is ${store.getGoal()?.status ?? "deleted"}; nothing is running`);
 	intentOf(store, params.intent_id);
 	const text = params.text.trim();
 	if (!text) throw new ArtexError(kind === "kill" ? "reason is required" : "message is required");
@@ -414,7 +485,7 @@ export async function requestCommand(
 	const deadline = Date.now() + COMMAND_TIMEOUT_MS;
 	while (Date.now() < deadline && !signal?.aborted) {
 		const current = store.getCommand(command.id);
-		if (!current) return "dropped: the goal was removed";
+		if (!current) return "dropped: the task was deleted";
 		if (current.done_at !== null && current.result !== "processing") return current.result ?? "done";
 		await Bun.sleep(COMMAND_POLL_MS);
 	}
@@ -442,7 +513,7 @@ export async function askOperator(
 	const deadline = Date.now() + (opts.timeoutMs ?? ASK_TIMEOUT_MS);
 	for (;;) {
 		const current = store.getQuestion(question.id);
-		if (!current) return "No answer: the goal was removed. Stop.";
+		if (!current) return "No answer: the task was deleted. Stop.";
 		if (current.closed_at !== null) {
 			if (current.closed_by === "main") return `Operator answered: ${current.answer ?? ""}`;
 			return `No answer (${current.closed_by}). Record what you know as facts and finish.`;
@@ -467,7 +538,7 @@ function requireMain(caller: Caller, what: string): void {
 export function answerOperator(store: GraphStore, caller: Caller, params: { question_id: string; answer: string }): string {
 	requireMain(caller, "answer operator questions");
 	const question = store.getQuestion(params.question_id);
-	if (!question || question.goal_id !== store.getGoal()?.id) throw new ArtexError(`no question ${params.question_id} in the current goal`);
+	if (!question) throw new ArtexError(`no question ${params.question_id} in this task`);
 	const answer = params.answer.trim();
 	if (!answer) throw new ArtexError("answer is required");
 	if (!store.closeQuestion(question.id, "main", answer)) throw new ArtexError(`question ${question.id} is already closed (${question.closed_by})`);
@@ -478,7 +549,7 @@ export function answerOperator(store: GraphStore, caller: Caller, params: { ques
 export function addHint(store: GraphStore, caller: Caller, text: string): string {
 	requireMain(caller, "add hints");
 	const goalNode = store.goalNode();
-	if (!goalNode) throw new ArtexError("no goal.");
+	if (!goalNode) throw new ArtexError("this task was deleted.");
 	const content = text.trim();
 	if (!content) throw new ArtexError("text is required");
 	const node = store.addNode({ kind: "hint", author: "user", content: `(relayed by the main agent) ${content}` }, [
@@ -487,22 +558,22 @@ export function addHint(store: GraphStore, caller: Caller, text: string): string
 	return `ok: hint ${node.id}; the planner reads it in its next round`;
 }
 
-/** What the main agent is told when the user starts a goal with `/artex <prompt>`. */
-export function goalStartedMessage(prompt: string): string {
+/** What the main agent is told when the user starts a task with `/artex <prompt>`. */
+export function goalStartedMessage(task: Goal): string {
 	return [
-		"ARTEX: the user started a goal with /artex:",
+		`ARTEX: the user started task #${task.number} with /artex:`,
 		"",
-		prompt,
+		task.prompt,
 		"",
 		"ARTEX's planner and workers carry it out; do not do the work yourself.",
-		"Check with artex_graph_overview that ARTEX has started (goal status, active runs), then tell the user in one or two sentences.",
+		`Check with artex_graph_overview (task: ${task.number}) that ARTEX has started (task status, active runs), then tell the user in one or two sentences.`,
 	].join("\n");
 }
 
 /** What the main agent is told when a worker asks the operator. */
-export function operatorMessage(question: Question, intent: GraphNode | undefined): string {
+export function operatorMessage(question: Question, intent: GraphNode | undefined, task: Goal): string {
 	return [
-		`ARTEX: worker ${question.agent_id ?? "?"} (intent ${question.intent_id}${intent ? `: ${clip(intent.content, 200)}` : ""}) asks the operator:`,
+		`ARTEX: task #${task.number}: worker ${question.agent_id ?? "?"} (intent ${question.intent_id}${intent ? `: ${clip(intent.content, 200)}` : ""}) asks the operator:`,
 		"",
 		question.question,
 		"",
@@ -510,8 +581,42 @@ export function operatorMessage(question: Question, intent: GraphNode | undefine
 		"Ask the user this with the `ask` tool. Do not answer it yourself or guess the answer.",
 		"Then coordinate from their reply:",
 		"- artex_operator_answer(question_id, answer) passes the reply to the worker, which resumes with it;",
-		"- if the reply changes the plan, also artex_work_steer or artex_work_kill for that worker, and artex_add_hint to tell the planner.",
+		`- if the reply changes the plan, also artex_work_steer or artex_work_kill for that worker, and artex_add_hint (task: ${task.number}) to tell the planner.`,
 	].join("\n");
+}
+
+/** What a main-session call names: a row of one task, or the task itself by number. */
+type Selector = { node: string } | { block: string } | { question: string } | { task: number | undefined };
+
+/** The task a tool call is about. A subagent only ever reaches the task it was launched for. */
+export function scope(project: ProjectStore, caller: Caller, sel: Selector): GraphStore {
+	if (caller.kind !== "main") {
+		const own = caller.id === undefined ? undefined : project.ofAgent(caller.id);
+		if (!own) throw new ArtexError("this agent does not belong to an ARTEX task");
+		return own;
+	}
+	if ("task" in sel) {
+		const store = project.task(pickTask(project.tasks(), sel.task, ["running"], "pass task: <number>").id);
+		if (!store) throw new ArtexError("this task was deleted.");
+		return store;
+	}
+	const [what, id, store] =
+		"node" in sel
+			? ["node", sel.node, project.ofNode(sel.node)]
+			: "block" in sel
+				? ["block", sel.block, project.ofBlock(sel.block)]
+				: ["question", sel.question, project.ofQuestion(sel.question)];
+	if (!store) throw new ArtexError(`no ${what} ${id}`);
+	return store;
+}
+
+/** The overview for the main session: with several tasks and none named, the list comes first. */
+export function mainOverview(project: ProjectStore, task: number | undefined): string {
+	const tasks = project.tasks();
+	if (task !== undefined || tasks.length < 2) return overview(scope(project, { kind: "main" }, { task }));
+	const running = tasks.filter(t => t.status === "running");
+	const only = running.length === 1 ? project.task((running[0] as Goal).id) : undefined;
+	return [`Tasks (pass task: <number> for one in full):\n${taskLines(tasks)}`, ...(only ? [overview(only)] : [])].join("\n\n");
 }
 
 type ToolDefinition = Parameters<ExtensionAPI["registerTool"]>[0];
@@ -528,20 +633,23 @@ function guarded(def: ToolDefinition): ToolDefinition {
 	} as ToolDefinition;
 }
 
-export function registerGraphTools(pi: ExtensionAPI, getStore: (cwd: string) => GraphStore): void {
+export function registerGraphTools(pi: ExtensionAPI, getProject: (cwd: string) => ProjectStore): void {
 	const z = pi.zod;
 	const text = (out: string) => ({ content: [{ type: "text" as const, text: out }] });
+	const storeOf = (ctx: { cwd: string; agent?: Caller }, sel: Selector) => scope(getProject(ctx.cwd), ctx.agent ?? {}, sel);
+	const task = z.number().int().min(1).optional().describe("Main session only: the task's number. Default: the only task, or the only running one.");
 	const registerTool = (def: ToolDefinition) => pi.registerTool(guarded(def));
 
 	registerTool({
 		name: "artex_graph_overview",
 		label: "ARTEX overview",
-		description: "Show the ARTEX goal, intents with status, user hints and latest digest.",
-		parameters: z.object({}),
+		description: "Show an ARTEX task: its goals with their results, intents with status, user hints and latest digest. Without `task`, a project with several tasks lists them first.",
+		parameters: z.object({ task }),
 		loadMode: "essential",
 		approval: "read",
-		async execute(_id, _params, _signal, _onUpdate, ctx) {
-			return text(overview(getStore(ctx.cwd)));
+		async execute(_id, params, _signal, _onUpdate, ctx) {
+			if (ctx.agent?.kind === "main") return text(mainOverview(getProject(ctx.cwd), params.task));
+			return text(overview(storeOf(ctx, { task: undefined })));
 		},
 	});
 
@@ -552,15 +660,16 @@ export function registerGraphTools(pi: ExtensionAPI, getStore: (cwd: string) => 
 			"List ARTEX graph nodes newest first (default 20), filtered by kind, status and q (substring of the content). Paged: pass the reported `before` id for the next page. Content is shortened; artex_node_detail(id) gives it in full.",
 		parameters: z.object({
 			kind: z.enum(NODE_KINDS).optional(),
-			status: z.enum(INTENT_STATUSES).optional(),
+			status: z.enum(NODE_STATUSES).optional(),
 			q: z.string().optional(),
 			before: z.string().optional(),
 			limit: z.number().int().min(1).max(200).optional(),
+			task,
 		}),
 		loadMode: "essential",
 		approval: "read",
 		async execute(_id, params, _signal, _onUpdate, ctx) {
-			return text(query(getStore(ctx.cwd), params));
+			return text(query(storeOf(ctx, { task: params.task }), params));
 		},
 	});
 
@@ -568,11 +677,11 @@ export function registerGraphTools(pi: ExtensionAPI, getStore: (cwd: string) => 
 		name: "artex_graph_digest",
 		label: "ARTEX digest",
 		description: "Show the latest ARTEX progress digest and node counts.",
-		parameters: z.object({}),
+		parameters: z.object({ task }),
 		loadMode: "essential",
 		approval: "read",
-		async execute(_id, _params, _signal, _onUpdate, ctx) {
-			return text(digest(getStore(ctx.cwd)));
+		async execute(_id, params, _signal, _onUpdate, ctx) {
+			return text(digest(storeOf(ctx, { task: params.task })));
 		},
 	});
 
@@ -585,11 +694,12 @@ export function registerGraphTools(pi: ExtensionAPI, getStore: (cwd: string) => 
 			kind: z.enum(SUBMIT_KINDS),
 			content: z.string().min(1).max(MAX_CONTENT),
 			derived_from: z.array(z.string()).optional(),
+			goal_id: z.string().optional().describe("Intents only: the open goal it serves. Required when more than one goal is open."),
 		}),
 		loadMode: "essential",
 		approval: "write",
 		async execute(_id, params, _signal, _onUpdate, ctx) {
-			return text(submit(getStore(ctx.cwd), ctx.agent?.name, params));
+			return text(submit(storeOf(ctx, { task: undefined }), ctx.agent?.name, params));
 		},
 	});
 
@@ -605,25 +715,49 @@ export function registerGraphTools(pi: ExtensionAPI, getStore: (cwd: string) => 
 		loadMode: "essential",
 		approval: "write",
 		async execute(_id, params, _signal, _onUpdate, ctx) {
-			return text(finishIntent(getStore(ctx.cwd), ctx.agent?.name, params));
+			return text(finishIntent(storeOf(ctx, { task: undefined }), ctx.agent?.name, params));
 		},
 	});
 
 	registerTool({
-		name: "artex_goal_resolve",
-		label: "ARTEX resolve goal",
+		name: "artex_goals_set",
+		label: "ARTEX set goals",
+		description: "Goal decomposer only: submit every goal the main goal splits into, most important first. Call exactly once.",
+		parameters: z.object({ run_token: z.string(), goals: z.array(z.string().min(1).max(MAX_CONTENT)).min(1).max(MAX_GOALS) }),
+		loadMode: "essential",
+		approval: "write",
+		async execute(_id, params, _signal, _onUpdate, ctx) {
+			return text(setGoals(storeOf(ctx, { task: undefined }), ctx.agent?.name, params));
+		},
+	});
+
+	registerTool({
+		name: "artex_goal_prove",
+		label: "ARTEX prove goal",
 		description:
-			"Planner only: close the goal as achieved or blocked. achieved requires evidence_ids: the ids of the facts that prove the goal (at least one observed worker fact). blocked explains why no viable direction remains.",
+			"Planner only: mark one open goal met. evidence_ids are the facts that prove it (at least one observed worker fact); reason is the goal's result as the user reads it: the answer and the measured values. The task is achieved when its last open goal is met.",
 		parameters: z.object({
 			run_token: z.string(),
-			status: z.enum(["achieved", "blocked"] as const),
-			summary: z.string().min(1).max(MAX_CONTENT),
-			evidence_ids: z.array(z.string()).optional(),
+			goal_id: z.string(),
+			evidence_ids: z.array(z.string()).min(1),
+			reason: z.string().min(1).max(MAX_CONTENT),
 		}),
 		loadMode: "essential",
 		approval: "write",
 		async execute(_id, params, _signal, _onUpdate, ctx) {
-			return text(resolveGoal(getStore(ctx.cwd), ctx.agent?.name, params));
+			return text(proveGoal(storeOf(ctx, { task: undefined }), ctx.agent?.name, params));
+		},
+	});
+
+	registerTool({
+		name: "artex_task_block",
+		label: "ARTEX block task",
+		description: "Planner only: close the whole task as blocked because no viable direction remains for the goals still open. reason explains why.",
+		parameters: z.object({ run_token: z.string(), reason: z.string().min(1).max(MAX_CONTENT) }),
+		loadMode: "essential",
+		approval: "write",
+		async execute(_id, params, _signal, _onUpdate, ctx) {
+			return text(blockTask(storeOf(ctx, { task: undefined }), ctx.agent?.name, params));
 		},
 	});
 
@@ -636,7 +770,7 @@ export function registerGraphTools(pi: ExtensionAPI, getStore: (cwd: string) => 
 		loadMode: "essential",
 		approval: "read",
 		async execute(_id, params, _signal, _onUpdate, ctx) {
-			return text(nodeDetail(getStore(ctx.cwd), params.id));
+			return text(nodeDetail(storeOf(ctx, { node: params.id }), params.id));
 		},
 	});
 
@@ -648,7 +782,7 @@ export function registerGraphTools(pi: ExtensionAPI, getStore: (cwd: string) => 
 		loadMode: "essential",
 		approval: "read",
 		async execute(_id, params, _signal, _onUpdate, ctx) {
-			return text(expandBlock(getStore(ctx.cwd), params.block_id));
+			return text(expandBlock(storeOf(ctx, { block: params.block_id }), params.block_id));
 		},
 	});
 
@@ -663,7 +797,7 @@ export function registerGraphTools(pi: ExtensionAPI, getStore: (cwd: string) => 
 		loadMode: "essential",
 		approval: "read",
 		async execute(_id, params, _signal, _onUpdate, ctx) {
-			return text(workerOutput(getStore(ctx.cwd), ctx.cwd, reader, params.intent_id));
+			return text(workerOutput(storeOf(ctx, { node: params.intent_id }), ctx.cwd, reader, params.intent_id));
 		},
 	});
 
@@ -687,7 +821,7 @@ export function registerGraphTools(pi: ExtensionAPI, getStore: (cwd: string) => 
 		approval: "read",
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const { intent_id, ...query } = params;
-			return text(workerTrace(getStore(ctx.cwd), ctx.cwd, reader, intent_id, query));
+			return text(workerTrace(storeOf(ctx, { node: intent_id }), ctx.cwd, reader, intent_id, query));
 		},
 	});
 
@@ -695,12 +829,12 @@ export function registerGraphTools(pi: ExtensionAPI, getStore: (cwd: string) => 
 		name: "artex_worker_search",
 		label: "ARTEX worker search",
 		description:
-			"Keyword search across the traces of every worker run in the goal. Use it when facts miss a raw detail (a path, value or error) an earlier worker saw. Returns matching step summaries with intent ids; read them with artex_worker_trace.",
-		parameters: z.object({ q: z.string().min(1), limit: z.number().int().min(1).max(500).optional() }),
+			"Keyword search across the traces of every worker run in the task. Use it when facts miss a raw detail (a path, value or error) an earlier worker saw. Returns matching step summaries with intent ids; read them with artex_worker_trace.",
+		parameters: z.object({ q: z.string().min(1), limit: z.number().int().min(1).max(500).optional(), task }),
 		loadMode: "essential",
 		approval: "read",
 		async execute(_id, params, _signal, _onUpdate, ctx) {
-			return text(workerSearch(getStore(ctx.cwd), ctx.cwd, reader, params.q, params.limit));
+			return text(workerSearch(storeOf(ctx, { task: params.task }), ctx.cwd, reader, params.q, params.limit));
 		},
 	});
 
@@ -713,7 +847,7 @@ export function registerGraphTools(pi: ExtensionAPI, getStore: (cwd: string) => 
 		loadMode: "essential",
 		approval: "read",
 		async execute(_id, params, signal, _onUpdate, ctx) {
-			return text(await askOperator(getStore(ctx.cwd), ctx.agent ?? {}, params, { signal }));
+			return text(await askOperator(storeOf(ctx, { task: undefined }), ctx.agent ?? {}, params, { signal }));
 		},
 	});
 
@@ -726,7 +860,7 @@ export function registerGraphTools(pi: ExtensionAPI, getStore: (cwd: string) => 
 		loadMode: "essential",
 		approval: "write",
 		async execute(_id, params, _signal, _onUpdate, ctx) {
-			return text(answerOperator(getStore(ctx.cwd), ctx.agent ?? {}, params));
+			return text(answerOperator(storeOf(ctx, { question: params.question_id }), ctx.agent ?? {}, params));
 		},
 	});
 
@@ -735,11 +869,11 @@ export function registerGraphTools(pi: ExtensionAPI, getStore: (cwd: string) => 
 		label: "ARTEX add hint",
 		description:
 			"Main session only: relay a decision of the user to the ARTEX planner as a hint (the planner treats hints as user instructions and plans a new round soon).",
-		parameters: z.object({ text: z.string().min(1).max(MAX_CONTENT) }),
+		parameters: z.object({ text: z.string().min(1).max(MAX_CONTENT), task }),
 		loadMode: "essential",
 		approval: "write",
 		async execute(_id, params, _signal, _onUpdate, ctx) {
-			return text(addHint(getStore(ctx.cwd), ctx.agent ?? {}, params.text));
+			return text(addHint(storeOf(ctx, { task: params.task }), ctx.agent ?? {}, params.text));
 		},
 	});
 
@@ -752,7 +886,7 @@ export function registerGraphTools(pi: ExtensionAPI, getStore: (cwd: string) => 
 		loadMode: "essential",
 		approval: "write",
 		async execute(_id, params, signal, _onUpdate, ctx) {
-			const out = await requestCommand(getStore(ctx.cwd), ctx.agent ?? {}, "kill", { ...params, text: params.reason }, signal);
+			const out = await requestCommand(storeOf(ctx, { node: params.intent_id }), ctx.agent ?? {}, "kill", { ...params, text: params.reason }, signal);
 			return text(out);
 		},
 	});
@@ -766,7 +900,7 @@ export function registerGraphTools(pi: ExtensionAPI, getStore: (cwd: string) => 
 		loadMode: "essential",
 		approval: "write",
 		async execute(_id, params, signal, _onUpdate, ctx) {
-			const out = await requestCommand(getStore(ctx.cwd), ctx.agent ?? {}, "steer", { ...params, text: params.message }, signal);
+			const out = await requestCommand(storeOf(ctx, { node: params.intent_id }), ctx.agent ?? {}, "steer", { ...params, text: params.message }, signal);
 			return text(out);
 		},
 	});

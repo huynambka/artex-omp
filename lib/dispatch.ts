@@ -69,7 +69,8 @@ export function createDispatcher(pi: ExtensionAPI, getCtx: () => ExtensionContex
 			const { agents } = await host.discoverAgents(ctx.cwd);
 			const agent = pickAgent(agents, req.role, () => bundledAgent(req.role));
 			// `/artex config` picks; unset keeps omp's usual choice (agent frontmatter, else the session model).
-			const role = loadConfig(ctx.cwd)[req.role];
+			// The goal decomposer runs on the planner's model and effort.
+			const role = loadConfig(ctx.cwd)[req.role === "goals" ? "planner" : req.role];
 			const result = await host.runSubprocess({
 				cwd: ctx.cwd,
 				agent,

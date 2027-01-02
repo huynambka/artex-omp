@@ -1,10 +1,13 @@
 import * as crypto from "node:crypto";
 import * as path from "node:path";
 import type { AgentView } from "./engine";
-import type { Snapshot } from "./store";
+import type { Snapshot, TaskSummary } from "./store";
 import { capItems, type TranscriptItem } from "./transcript-model";
 
 export interface WebPayload {
+	/** Every task of the project, newest first. */
+	tasks: TaskSummary[];
+	/** The task asked for, and its live agents; null without one or when it was deleted. */
 	snapshot: Snapshot | null;
 	agents: AgentView[];
 }
@@ -18,6 +21,8 @@ export interface WebServer {
 	/** Full URL including the access token. */
 	url: string;
 	port: number;
+	/** Address of a task's page, or of the task list. */
+	urlOf(task?: string): string;
 	/** Push the current payload to every connected browser (debounced). */
 	changed(): void;
 	stop(): void;
@@ -29,17 +34,18 @@ const encoder = new TextEncoder();
 
 export function startWebServer(opts: {
 	distDir: string;
-	payload: () => WebPayload;
-	/** Transcript of a subagent of the current goal; undefined for an agent the goal does not know. */
-	transcript?: (agentId: string) => TranscriptItem[] | undefined;
+	payload: (task: string | null) => WebPayload;
+	/** Transcript of a subagent of a task; undefined for a task or agent that does not exist. */
+	transcript?: (task: string, agentId: string) => TranscriptItem[] | undefined;
 	onError?: (err: unknown) => void;
 }): WebServer {
 	const token = crypto.randomBytes(18).toString("base64url");
 	const distDir = path.resolve(opts.distDir);
-	const clients = new Set<ReadableStreamDefaultController<Uint8Array>>();
+	/** Connected browsers and the task each one shows. */
+	const clients = new Map<ReadableStreamDefaultController<Uint8Array>, string | null>();
 	let pending: ReturnType<typeof setTimeout> | undefined;
 
-	const frame = (): Uint8Array => encoder.encode(`data: ${JSON.stringify(opts.payload())}\n\n`);
+	const frame = (task: string | null): Uint8Array => encoder.encode(`data: ${JSON.stringify(opts.payload(task))}\n\n`);
 	const send = (client: ReadableStreamDefaultController<Uint8Array>, chunk: Uint8Array) => {
 		try {
 			client.enqueue(chunk);
@@ -51,14 +57,16 @@ export function startWebServer(opts: {
 		pending = undefined;
 		if (clients.size === 0) return;
 		try {
-			const chunk = frame();
-			for (const client of [...clients]) send(client, chunk);
+			for (const [task, viewers] of Map.groupBy([...clients], ([, task]) => task)) {
+				const chunk = frame(task);
+				for (const [client] of viewers) send(client, chunk);
+			}
 		} catch (err) {
 			opts.onError?.(err);
 		}
 	};
 	const heartbeat = setInterval(() => {
-		for (const client of [...clients]) send(client, encoder.encode(": ping\n\n"));
+		for (const client of [...clients.keys()]) send(client, encoder.encode(": ping\n\n"));
 	}, HEARTBEAT_MS);
 	heartbeat.unref?.();
 
@@ -71,10 +79,11 @@ export function startWebServer(opts: {
 				const url = new URL(req.url);
 				if (url.pathname.startsWith("/api/")) {
 					if (url.searchParams.get("token") !== token) return new Response("Forbidden", { status: 403 });
-					if (url.pathname === "/api/state") return Response.json(opts.payload());
+					const task = url.searchParams.get("task");
+					if (url.pathname === "/api/state") return Response.json(opts.payload(task));
 					if (url.pathname === "/api/transcript") {
 						const agentId = url.searchParams.get("agent") ?? "";
-						const items = agentId ? opts.transcript?.(agentId) : undefined;
+						const items = task && agentId ? opts.transcript?.(task, agentId) : undefined;
 						if (!items) return new Response("Unknown agent", { status: 404 });
 						return Response.json({ agentId, items: capItems(items) } satisfies TranscriptPayload);
 					}
@@ -83,8 +92,8 @@ export function startWebServer(opts: {
 						const stream = new ReadableStream<Uint8Array>({
 							start(controller) {
 								self = controller;
-								clients.add(controller);
-								controller.enqueue(frame());
+								clients.set(controller, task);
+								controller.enqueue(frame(task));
 							},
 							cancel() {
 								if (self) clients.delete(self);
@@ -110,16 +119,18 @@ export function startWebServer(opts: {
 	});
 
 	const port = server.port ?? 0;
+	const base = `http://127.0.0.1:${port}/?token=${token}`;
 	return {
-		url: `http://127.0.0.1:${port}/?token=${token}`,
+		url: base,
 		port,
+		urlOf: task => (task === undefined ? base : `${base}#/t/${task}/goals`),
 		changed() {
 			if (pending === undefined) pending = setTimeout(broadcast, DEBOUNCE_MS);
 		},
 		stop() {
 			clearInterval(heartbeat);
 			clearTimeout(pending);
-			for (const client of [...clients]) {
+			for (const client of [...clients.keys()]) {
 				try {
 					client.close();
 				} catch {}

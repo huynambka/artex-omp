@@ -18,9 +18,11 @@ function snap(content: Partial<Record<string, string>> = {}): Snapshot {
 		status,
 		author: "worker" as const,
 		created_at: at,
+		number: null,
+		result: null,
 	});
 	return {
-		goal: { id: "g", prompt: "p", status: "running", generation: 0, summary: null, created_at: 0, updated_at: 0 },
+		goal: { id: "g", number: 1, decomposed_at: 0, owner_pid: null, owner_seen_at: null, prompt: "p", status: "running", generation: 0, summary: null, created_at: 0, updated_at: 0 },
 		nodes: [
 			node("goal", "goal"),
 			node("i1", "intent", "done", 1),
@@ -68,13 +70,29 @@ describe("buildGraphCanvas", () => {
 	test("one box per visible node, left to right: hint → goal → intents → fact", () => {
 		const rows = text(snap());
 		const all = rows.join("\n");
-		for (const label of ["hint", "goal · running", "intent · done", "intent · running", "intent · pending", "fact · worker", "digest"]) {
+		for (const label of ["hint", "main goal · running", "intent · done", "intent · running", "intent · pending", "fact · worker", "digest"]) {
 			expect(all).toContain(label);
 		}
 		const col = (label: string) => rows.find(r => r.includes(label))!.indexOf(label);
-		expect(col(" hint ")).toBeLessThan(col("goal · running"));
-		expect(col("goal · running")).toBeLessThan(col("intent · done"));
+		expect(col(" hint ")).toBeLessThan(col("main goal · running"));
+		expect(col("main goal · running")).toBeLessThan(col("intent · done"));
 		expect(col("intent · done")).toBeLessThan(col("fact · worker"));
+	});
+
+	test("goals sit between the main goal and their intents; the evidence edge back to a goal is not drawn", () => {
+		const s = snap();
+		s.nodes.push({ ...s.nodes[0]!, id: "s1", kind: "subgoal", content: "best month", status: "met", number: 1, result: "May" });
+		s.edges = s.edges.filter(e => !(e.from_id === "goal" && e.to_id === "i1"));
+		s.edges.push(
+			{ goal_id: "g", from_id: "goal", to_id: "s1", kind: "spawns" },
+			{ goal_id: "g", from_id: "s1", to_id: "i1", kind: "spawns" },
+			{ goal_id: "g", from_id: "f1", to_id: "s1", kind: "proves" },
+		);
+		const rows = text(s);
+		const col = (label: string) => rows.find(r => r.includes(label))!.indexOf(label);
+		expect(col("main goal · running")).toBeLessThan(col("goal #1 · met"));
+		expect(col("goal #1 · met")).toBeLessThan(col("intent · done"));
+		expect(rows.join("").split("▶").length - 1).toBe(7);
 	});
 
 	test("every drawn edge ends in an arrow at its target, and boxes keep their width", () => {
@@ -108,9 +126,9 @@ describe("renderGraphTab", () => {
 		expect(out.rows.at(-1)).toContain("scroll");
 	});
 
-	test("no goal says so", () => {
+	test("a deleted task says so", () => {
 		const out = renderGraphTab({ snapshot: undefined, scrollX: 0, scrollY: 0, width: 50, height: 6 }, plain, fit);
-		expect(out.rows.join("\n")).toContain("no goal");
+		expect(out.rows.join("\n")).toContain("this task was deleted");
 		expect(out.rows).toHaveLength(6);
 	});
 });

@@ -42,8 +42,23 @@ export function busyMs(row: AgentRow, now: number): number {
 	return row.runs.reduce((ms, r) => ms + ((r.ended_at ?? now) - r.started_at), 0);
 }
 
+/** Whether a planner run is the goal decomposer's (round 0), told by the id the engine gave it. */
+export function isDecomposition(run: Run): boolean {
+	return run.agent_id?.startsWith("ArtexGoals") ?? false;
+}
+
+/** Planning rounds of a planner row; splitting the main goal is not one. */
+export function roundCount(row: AgentRow): number {
+	return row.runs.filter(r => !isDecomposition(r)).length;
+}
+
+export function roundsText(row: AgentRow): string {
+	const n = roundCount(row);
+	return `${n} round${n === 1 ? "" : "s"}`;
+}
+
 export function agentTask(row: AgentRow): string {
-	if (row.role === "planner") return `${row.runs.length} round${row.runs.length === 1 ? "" : "s"} · plans intents, judges the goal`;
+	if (row.role === "planner") return `${roundsText(row)} · plans intents, judges the goals`;
 	return row.intent ? row.intent.content.replace(/\s+/g, " ").trim() : "Worker";
 }
 

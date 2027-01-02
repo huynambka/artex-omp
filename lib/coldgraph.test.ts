@@ -87,8 +87,8 @@ describe("maintainCold with the store", () => {
 	test("the overview hides folded intents and shows their block; expand lists the members", () => {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "artex-cold-"));
 		dirs.push(dir);
-		const store: GraphStore = openStore(path.join(dir, "graph.sqlite"));
-		store.createGoal("g");
+		const project = openStore(path.join(dir, "graph.sqlite"));
+		const store: GraphStore = project.createTask("g");
 		const goal = store.goalNode()!;
 		const old = store.addNode({ kind: "intent", author: "planner", content: "old settled work", status: "done" }, [{ from: goal.id, to: "$self", kind: "spawns" }]);
 		const fact = store.addNode({ kind: "fact", author: "worker", content: "old fact" }, [{ from: old.id, to: "$self", kind: "yields" }]);
@@ -103,6 +103,6 @@ describe("maintainCold with the store", () => {
 		expect(text).toContain("live work");
 		expect(text).toContain(`- ${block!.id}: 1 settled intent (done 1), 1 fact: "old settled work" [done]`);
 		expect(expandBlock(store, block!.id)).toContain("old fact");
-		store.close();
+		project.close();
 	});
 });

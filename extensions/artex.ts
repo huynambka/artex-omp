@@ -5,67 +5,42 @@ import { loadConfig } from "../lib/config";
 import { runConfigCommand } from "../lib/config-command";
 import { artexCompletions } from "../lib/completions";
 import { createDispatcher, createSteerer } from "../lib/dispatch";
-import { createEngine, type Engine } from "../lib/engine";
-import { ArtexError, type GraphStore, liveOwner, openStore } from "../lib/store";
+import { parseCommand, USAGE } from "../lib/command";
+import { ArtexError, type Goal, openStore, type ProjectStore } from "../lib/store";
+import { TaskManager } from "../lib/tasks";
 import { deniedTools, goalStartedMessage, operatorMessage, registerGraphTools } from "../lib/tools";
 import { PLANNER_KEY } from "../lib/agent-state";
-import { agentTranscript, TranscriptReader, transcriptDir } from "../lib/transcript";
-import { showArtex } from "../lib/view";
+import { agentTranscript, TranscriptReader } from "../lib/transcript";
+import { confirmRemoveTask, showHistory, showTask } from "../lib/view";
 import { startWebServer, type WebServer } from "../lib/web";
 
 /** Built web UI shipped with the package. */
 const WEB_DIST = path.join(import.meta.dir, "..", "web", "dist");
 
-const USAGE = "ARTEX: usage: /artex <prompt> | show | web | config | hint <text> | stop | resume | drop";
 const dbPath = (cwd: string) => path.join(cwd, ".omp", "artex", "graph.sqlite");
 
-/** Another live process (never this one: a session restart here has already disposed its engine). */
-function otherProcessAlive(pid: number): boolean {
-	if (pid === process.pid) return false;
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch (err) {
-		return (err as NodeJS.ErrnoException).code === "EPERM";
-	}
-}
-
-/** Refuse controls that would disturb a goal another omp process is running in this project. */
-function assertOwned(store: GraphStore): void {
-	const goal = store.getGoal();
-	const pid = goal && liveOwner(goal, otherProcessAlive);
-	if (pid !== undefined) throw new ArtexError(`the goal is running in another omp process (pid ${pid}); control it from there.`);
-}
-
 // Tool-side connections, shared by every session in this thread (main and in-process subagents).
-const toolStores = new Map<string, GraphStore>();
-function toolStore(cwd: string): GraphStore {
+const toolStores = new Map<string, ProjectStore>();
+function toolStore(cwd: string): ProjectStore {
 	let store = toolStores.get(cwd);
 	if (!store) {
-		if (!fs.existsSync(dbPath(cwd))) throw new ArtexError("no active goal.");
+		if (!fs.existsSync(dbPath(cwd))) throw new ArtexError("no task. Start one with /artex <prompt>.");
 		store = openStore(dbPath(cwd));
 		toolStores.set(cwd, store);
 	}
 	return store;
 }
 
-interface Graph {
-	store: GraphStore;
-	engine: Engine;
-}
-
 interface MainState {
 	ctx: ExtensionContext;
-	/** Open only once the project has a graph database; the first goal creates it. */
-	graph?: Graph;
+	/** Open only once the project has a graph database; the first task creates it. */
+	tasks?: TaskManager;
 	web?: WebServer;
 }
 
-/** Start the graph web server (random localhost port) while a goal exists; announce the URL once. */
-function ensureWeb(state: MainState): WebServer | undefined {
+/** The web server (random localhost port), started on first use; it runs while the project has a task. */
+function ensureWeb(state: MainState, tasks: TaskManager): WebServer | undefined {
 	if (state.web) return state.web;
-	const graph = state.graph;
-	if (!graph?.store.getGoal()) return undefined;
 	if (!fs.existsSync(path.join(WEB_DIST, "index.html"))) {
 		state.ctx.ui.notify(`ARTEX: web UI is not built (${WEB_DIST}). Run BUN_BE_BUN=1 omp run build:web in the package directory.`, "warning");
 		return undefined;
@@ -73,19 +48,25 @@ function ensureWeb(state: MainState): WebServer | undefined {
 	const reader = new TranscriptReader();
 	state.web = startWebServer({
 		distDir: WEB_DIST,
-		payload: () => ({ snapshot: graph.store.snapshot() ?? null, agents: graph.engine.agents() }),
-		transcript: key => {
-			const goal = graph.store.getGoal();
-			if (!goal) return undefined;
-			// Only rows of the current goal: a key never reaches the filesystem otherwise.
-			const runs = graph.store.listRuns();
-			if (key !== PLANNER_KEY && !runs.some(r => r.agent_id === key)) return undefined;
-			return agentTranscript(state.ctx.cwd, goal.id, key, runs, reader);
+		payload: task => {
+			const snapshot = task === null ? undefined : tasks.store(task)?.snapshot();
+			return { tasks: tasks.list(), snapshot: snapshot ?? null, agents: snapshot ? tasks.agents(snapshot.goal.id) : [] };
+		},
+		transcript: (task, key) => {
+			// Only rows of that task: a key never reaches the filesystem otherwise.
+			const runs = tasks.store(task)?.listRuns();
+			if (!runs || (key !== PLANNER_KEY && !runs.some(r => r.agent_id === key))) return undefined;
+			return agentTranscript(state.ctx.cwd, task, key, runs, reader);
 		},
 		onError: err => state.ctx.ui.notify(`ARTEX: web error: ${err instanceof Error ? err.message : String(err)}`, "error"),
 	});
-	state.ctx.ui.notify(`ARTEX web: ${state.web.url}`, "info");
 	return state.web;
+}
+
+/** Print the address of a task's page, or of the task list. */
+function announceWeb(state: MainState, tasks: TaskManager, task?: string): void {
+	const web = ensureWeb(state, tasks);
+	if (web) state.ctx.ui.notify(`ARTEX web: ${web.urlOf(task)}`, "info");
 }
 
 function stopWeb(state: MainState): void {
@@ -94,18 +75,22 @@ function stopWeb(state: MainState): void {
 }
 
 async function closeState(state: MainState): Promise<void> {
-	await state.graph?.engine.dispose();
 	stopWeb(state);
-	state.graph?.store.close();
+	await state.tasks?.dispose();
 }
 
-/** `/artex web`: print the web view's address, starting the server if it is not running. */
-function showWebUrl(state: MainState): void {
-	if (!state.graph?.store.getGoal()) throw new ArtexError("no goal; the web view runs while a goal exists. Start one with /artex <prompt>.");
-	const running = state.web !== undefined;
-	const web = ensureWeb(state);
-	// A freshly started server already announced its URL.
-	if (web && running) state.ctx.ui.notify(`ARTEX web: ${web.url}`, "info");
+/** Tell the user about tasks that were cut off, and about those another omp process is running. */
+function reportRecovery(ctx: ExtensionContext, found: ReturnType<TaskManager["recover"]>): void {
+	const numbers = (tasks: Goal[]) => tasks.map(t => `#${t.number}`).join(", ");
+	const [first, ...more] = found.interrupted;
+	if (first && more.length === 0) {
+		ctx.ui.notify(`ARTEX: task #${first.number} was interrupted; use /artex #${first.number} resume to continue.`, "warning");
+	} else if (first) {
+		ctx.ui.notify(`ARTEX: tasks ${numbers(found.interrupted)} were interrupted; use /artex #n resume to continue one.`, "warning");
+	}
+	for (const { task, pid } of found.elsewhere) {
+		ctx.ui.notify(`ARTEX: task #${task.number} is running in another omp process (pid ${pid}) for this project.`, "info");
+	}
 }
 
 export default function (pi: ExtensionAPI) {
@@ -116,60 +101,125 @@ export default function (pi: ExtensionAPI) {
 
 	const refreshStatus = () => {
 		if (!main) return;
-		const { graph, ctx, web } = main;
-		const goal = graph?.store.getGoal();
-		if (graph && goal) {
-			const questions = graph.store.openQuestions().length;
-			const asking = questions ? ` · ${questions} question${questions === 1 ? "" : "s"} for you` : "";
-			ctx.ui.setStatus("artex", `ARTEX ${goal.status} · ${graph.engine.agents().length} agent${asking}`);
-		} else {
-			ctx.ui.setStatus("artex", undefined);
-		}
-		web?.changed();
+		const { tasks, ctx, web } = main;
+		ctx.ui.setStatus("artex", tasks?.status());
+		// The last task can also be deleted from the history view.
+		if (web && tasks?.list().length === 0) stopWeb(main);
+		else web?.changed();
 	};
 
-	/** The project's graph, opened on first use. Creates the database when there is none. */
-	const openGraph = (state: MainState): Graph => {
-		if (state.graph) return state.graph;
-		const store = openStore(dbPath(state.ctx.cwd));
-		const engine = createEngine(
-			store,
-			createDispatcher(pi, () => state.ctx),
-			{
-				notify: (msg, level) => state.ctx.ui.notify(msg, level),
-				changed: refreshStatus,
-				// Starts a main-agent turn when idle (queued after the current one otherwise): it asks the user and coordinates.
-				askOperator: (question, intent) =>
-					pi.sendMessage(
-						{ customType: "artex-question", content: operatorMessage(question, intent), display: true, attribution: "agent" },
-						{ triggerTurn: true, deliverAs: "followUp" },
-					),
-			},
-			() => {
+	/** The project's tasks, opened on first use. Creates the database when there is none. */
+	const openTasks = (state: MainState): TaskManager => {
+		if (state.tasks) return state.tasks;
+		const tasks = new TaskManager(openStore(dbPath(state.ctx.cwd)), state.ctx.cwd, {
+			dispatch: createDispatcher(pi, () => state.ctx),
+			steer: createSteerer(pi),
+			settings: () => {
 				const config = loadConfig(state.ctx.cwd);
 				return { workers: config.workers, heartbeatSeconds: config.heartbeatSeconds };
 			},
-			{ steer: createSteerer(pi) },
-		);
-		state.graph = { store, engine };
-		if (store.recoverInterrupted(otherProcessAlive)) {
-			state.ctx.ui.notify("ARTEX: the goal was interrupted; use /artex resume to continue or /artex drop to delete it.", "warning");
-		} else {
-			const goal = store.getGoal();
-			const owner = goal && liveOwner(goal, otherProcessAlive);
-			if (owner !== undefined) state.ctx.ui.notify(`ARTEX: a goal is running in another omp process (pid ${owner}) for this project.`, "info");
-		}
-		return state.graph;
+			notify: (msg, level) => state.ctx.ui.notify(msg, level),
+			changed: refreshStatus,
+			// Starts a main-agent turn when idle (queued after the current one otherwise): it asks the user and coordinates.
+			askOperator: (question, intent, task) =>
+				pi.sendMessage(
+					{ customType: "artex-question", content: operatorMessage(question, intent, task), display: true, attribution: "agent" },
+					{ triggerTurn: true, deliverAs: "followUp" },
+				),
+		});
+		state.tasks = tasks;
+		reportRecovery(state.ctx, tasks.recover());
+		return tasks;
 	};
 
-	/** The graph of a project that has one, possibly created by another omp process since this session started. */
-	const existingGraph = (state: MainState): Graph | undefined =>
-		state.graph ?? (fs.existsSync(dbPath(state.ctx.cwd)) ? openGraph(state) : undefined);
+	/** The tasks of a project that has any, possibly created by another omp process since this session started. */
+	const existingTasks = (state: MainState): TaskManager | undefined =>
+		state.tasks ?? (fs.existsSync(dbPath(state.ctx.cwd)) ? openTasks(state) : undefined);
 
-	const requireGraph = (state: MainState): Graph => {
-		const graph = existingGraph(state);
-		if (!graph) throw new ArtexError("no goal. Start one with /artex <prompt>.");
-		return graph;
+	const requireTasks = (state: MainState): TaskManager => {
+		const tasks = existingTasks(state);
+		if (!tasks || tasks.list().length === 0) throw new ArtexError("no task. Start one with /artex <prompt>.");
+		return tasks;
+	};
+
+	const runCommand = async (state: MainState, args: string): Promise<void> => {
+		const { ctx } = state;
+		const command = parseCommand(args);
+		const say = (msg: string) => ctx.ui.notify(`ARTEX: ${msg}`, "info");
+		switch (command.kind) {
+			case "usage":
+				say(USAGE);
+				return;
+			case "config":
+				await runConfigCommand(ctx, command.args);
+				return;
+			case "create": {
+				const tasks = openTasks(state);
+				const task = tasks.create(command.prompt);
+				say(`task #${task.number} started.`);
+				announceWeb(state, tasks, task.id);
+				// The main agent learns the task and confirms ARTEX picked it up (a turn starts when idle).
+				pi.sendMessage(
+					{ customType: "artex-goal", content: goalStartedMessage(task), display: true, attribution: "agent" },
+					{ triggerTurn: true, deliverAs: "followUp" },
+				);
+				return;
+			}
+		}
+		const tasks = requireTasks(state);
+		switch (command.kind) {
+			case "history":
+				await showHistory(ctx, tasks);
+				return;
+			case "show": {
+				const all = tasks.list();
+				const clear = command.task !== undefined || all.length === 1 || all.filter(t => t.status === "running").length === 1;
+				if (clear) await showTask(ctx, tasks, tasks.find(command.task, ["running"], "use /artex #n show").id);
+				else await showHistory(ctx, tasks);
+				return;
+			}
+			case "web":
+				announceWeb(state, tasks, command.task === undefined ? undefined : tasks.find(command.task, [], "").id);
+				return;
+			case "stop": {
+				const task = tasks.find(command.task, ["running"], "use /artex #n stop");
+				await tasks.stop(task.id);
+				say(`task #${task.number} stopped; use /artex #${task.number} resume to continue.`);
+				return;
+			}
+			case "resume": {
+				const task = tasks.find(command.task, ["stopped", "interrupted"], "use /artex #n resume");
+				tasks.resume(task.id);
+				say(`task #${task.number} resumed.`);
+				announceWeb(state, tasks, task.id);
+				return;
+			}
+			case "hint": {
+				const task = tasks.find(command.task, ["running"], "use /artex #n hint <text>");
+				tasks.hint(task.id, command.text);
+				say(`hint added to task #${task.number}.`);
+				return;
+			}
+			case "add": {
+				const task = tasks.find(command.task, ["running"], "use /artex #n --add <goal>");
+				const goal = tasks.addGoal(task.id, command.goal);
+				say(`goal ${goal.number} added to task #${task.number}: ${goal.content}`);
+				return;
+			}
+			case "remove": {
+				const task = tasks.find(command.task, ["running"], "use /artex #n --remove <goal number>");
+				const goal = tasks.removeGoal(task.id, command.goal);
+				say(`goal ${goal.number} removed from task #${task.number}: ${goal.content}`);
+				return;
+			}
+			case "remove-task": {
+				const task = tasks.find(command.task, [], "use /artex --remove-task <n>");
+				if (ctx.hasUI && !(await confirmRemoveTask(ctx, task))) return;
+				await tasks.remove(task.id);
+				say(`task #${task.number} deleted.`);
+				return;
+			}
+		}
 	};
 
 	pi.on("session_start", async (_event, ctx) => {
@@ -178,9 +228,11 @@ export default function (pi: ExtensionAPI) {
 		const active = pi.getActiveTools();
 		if (active.some(name => denied.has(name))) await pi.setActiveTools(active.filter(name => !denied.has(name)));
 		if (ctx.agent.kind !== "main") return;
-		if (main) await closeState(main);
+		const previous = main;
+		main = undefined;
+		if (previous) await closeState(previous);
 		main = { ctx };
-		existingGraph(main);
+		existingTasks(main);
 		refreshStatus();
 	});
 
@@ -192,62 +244,21 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("artex", {
-		description: "ARTEX goal engine: /artex <prompt> | show | web | config | hint <text> | stop | resume | drop",
+		description: "ARTEX goal engine: /artex <prompt> | history | [#n] show | [#n] --add <goal> | --remove-task [n] | config",
 		getArgumentCompletions: (prefix: string) =>
-			artexCompletions(prefix, () => (main ? main.ctx.models.list().map(m => `${m.provider}/${m.id}`) : [])),
+			artexCompletions(
+				prefix,
+				() => (main ? main.ctx.models.list().map(m => `${m.provider}/${m.id}`) : []),
+				() => main?.tasks?.list() ?? [],
+			),
 		handler: async (args, ctx) => {
 			if (ctx.agent.kind !== "main" || !main) {
 				ctx.ui.notify("ARTEX: only available in the main session.", "error");
 				return;
 			}
 			main.ctx = ctx;
-			const input = args.trim();
-			const [head = "", ...rest] = input.split(/\s+/);
-			const tail = input.slice(head.length).trim();
 			try {
-				if (!input) {
-					ctx.ui.notify(USAGE, "info");
-				} else if (rest.length === 0 && head === "web") {
-					existingGraph(main);
-					showWebUrl(main);
-				} else if (rest.length === 0 && head === "show") {
-					const { store, engine } = requireGraph(main);
-					await showArtex(ctx, store, engine);
-				} else if (rest.length === 0 && head === "stop") {
-					const { store, engine } = requireGraph(main);
-					assertOwned(store);
-					await engine.stop();
-					ctx.ui.notify("ARTEX: stopped; use /artex resume to continue.", "info");
-				} else if (rest.length === 0 && head === "resume") {
-					const { store, engine } = requireGraph(main);
-					assertOwned(store);
-					engine.resume();
-					ctx.ui.notify("ARTEX: goal resumed.", "info");
-					ensureWeb(main);
-				} else if (rest.length === 0 && head === "drop") {
-					const { store, engine } = requireGraph(main);
-					assertOwned(store);
-					const goalId = store.getGoal()?.id;
-					await engine.drop();
-					stopWeb(main);
-					if (goalId) fs.rmSync(transcriptDir(ctx.cwd, goalId), { recursive: true, force: true });
-					ctx.ui.notify("ARTEX: goal and graph deleted.", "info");
-				} else if (head === "config") {
-					await runConfigCommand(ctx, rest);
-				} else if (head === "hint") {
-					if (!tail) throw new ArtexError(USAGE);
-					requireGraph(main).engine.hint(tail);
-					ctx.ui.notify("ARTEX: hint added.", "info");
-				} else {
-					openGraph(main).engine.start(input);
-					ctx.ui.notify("ARTEX: goal started.", "info");
-					ensureWeb(main);
-					// The main agent learns the goal and confirms ARTEX picked it up (a turn starts when idle).
-					pi.sendMessage(
-						{ customType: "artex-goal", content: goalStartedMessage(input), display: true, attribution: "agent" },
-						{ triggerTurn: true, deliverAs: "followUp" },
-					);
-				}
+				await runCommand(main, args);
 			} catch (err) {
 				if (!(err instanceof ArtexError)) throw err;
 				ctx.ui.notify(err.message, "error");

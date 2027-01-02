@@ -1,7 +1,7 @@
 // The exploration graph for Tern: HTML boxes placed by a generated stylesheet (Tern's `el` nodes take classes, not
 // inline styles, and no SVG). Pure: snapshot in, class names and CSS out; native-view.tsx draws it.
-import { computeGrid, drawnEdges, visibleNodes } from "./graph-layout";
-import type { EdgeKind, GraphNode, Snapshot } from "./store";
+import { computeGrid, type DrawnKind, drawnEdges, visibleNodes } from "./graph-layout";
+import type { GraphNode, Snapshot } from "./store";
 
 const NODE_W = 240;
 const NODE_H = 108;
@@ -15,7 +15,7 @@ const ARROW = 6;
 export interface NativeGraph {
 	nodes: Array<{ node: GraphNode; place: string }>;
 	/** Each edge is one straight line, or two rounded corners that meet halfway. */
-	edges: Array<{ key: string; kind: EdgeKind; live: boolean; parts: string[] }>;
+	edges: Array<{ key: string; kind: DrawnKind; live: boolean; parts: string[] }>;
 	/** Rules for the canvas size and every `place`/`parts` class. */
 	css: string;
 }
@@ -90,6 +90,13 @@ export const NATIVE_CSS = `
 .ax-name{flex:1;font-weight:600}
 .ax-sub{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;color:var(--t3,GrayText)}
 .ax-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:10px}
+.ax-goals{display:flex;flex-direction:column;gap:10px;max-width:960px;min-width:0}
+.ax-goalrow{display:flex;flex-direction:column;gap:6px;padding:9px 12px;border-radius:8px;min-width:0}
+.ax-goalrow.pick{cursor:pointer}
+.ax-goalrow.pick:hover{background:var(--l1,rgb(127 127 127 / 8%))}
+.ax-goalrow.sel{background:rgb(from var(--accent,#5b8dff) r g b / 14%)}
+.ax-goaltext{flex:1;min-width:0;font-weight:600}
+.ax-num{flex:none;color:var(--t3,GrayText);font-variant-numeric:tabular-nums}
 .ax-dot{flex:none;width:8px;height:8px;border-radius:50%;background:var(--ax-c,var(--t3,GrayText))}
 .ax-scroll{overflow-x:auto;padding-bottom:8px}
 .ax-canvas{position:relative}
@@ -99,6 +106,7 @@ export const NATIVE_CSS = `
 .ax-text{flex:1;min-height:0;overflow:hidden;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;font-size:12px;line-height:16px;max-height:48px;color:var(--t2,inherit)}
 .ax-foot{display:flex;justify-content:space-between;gap:8px;font-size:11px;color:var(--ax-c,var(--t3,GrayText))}
 .ax-goal-k{--ax-k:var(--lane-2,light-dark(#2fae74,#3ecf8e))}
+.ax-subgoal-k{--ax-k:var(--lane-3,light-dark(#d6457f,#ff7eb0))}
 .ax-intent-k{--ax-k:var(--lane-0,light-dark(#3d6fff,#5b8dff))}
 .ax-fact-k{--ax-k:var(--lane-5,light-dark(#d98a0b,#f5b13d))}
 .ax-hint-k{--ax-k:var(--lane-1,light-dark(#a86af4,#b98cff))}
@@ -106,7 +114,7 @@ export const NATIVE_CSS = `
 .ax-kind{font-weight:600;color:var(--ax-k)}
 .ax-id{margin-left:auto;font-size:11px;color:var(--t3,GrayText)}
 .running{--ax-c:var(--accent,#5b8dff)}
-.done,.achieved{--ax-c:light-dark(#1f8f5c,#3ecf8e)}
+.done,.achieved,.met{--ax-c:light-dark(#1f8f5c,#3ecf8e)}
 .failed,.blocked{--ax-c:light-dark(#d13438,#ff6b6b)}
 .interrupted,.stopped{--ax-c:light-dark(#b26a00,#f5b13d)}
 .ax-edge{color:var(--ax-e);opacity:.6}

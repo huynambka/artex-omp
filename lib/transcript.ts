@@ -1,8 +1,8 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { PLANNER_KEY } from "./agent-state";
+import { isDecomposition, PLANNER_KEY } from "./agent-state";
 import type { Run } from "./store";
-import { mergeRounds, parseTranscript, type TranscriptItem } from "./transcript-model";
+import { mergeRounds, parseTranscript, roundTitle, type TranscriptItem } from "./transcript-model";
 
 export type { TranscriptItem } from "./transcript-model";
 
@@ -18,7 +18,8 @@ export function transcriptFile(cwd: string, goalId: string, agentId: string): st
 export function agentTranscript(cwd: string, goalId: string, key: string, runs: Run[], reader: TranscriptReader): TranscriptItem[] {
 	const read = (run: Run) => (run.agent_id ? reader.read(transcriptFile(cwd, goalId, run.agent_id)) : []);
 	if (key === PLANNER_KEY) {
-		return mergeRounds(runs.filter(r => r.role === "planner").map(r => ({ startedAt: r.started_at, endedAt: r.ended_at, items: read(r) })));
+		const rounds = runs.filter(r => r.role === "planner");
+		return mergeRounds(rounds.map(r => ({ decomposition: isDecomposition(r), startedAt: r.started_at, endedAt: r.ended_at, items: read(r) })));
 	}
 	const run = runs.find(r => (r.agent_id ?? r.token) === key);
 	return run ? read(run) : [];
@@ -109,7 +110,7 @@ export function transcriptLines(items: TranscriptItem[], width: number, style: T
 			case "round": {
 				const time = new Date(item.startedAt).toLocaleTimeString();
 				const took = item.endedAt === null ? "running" : `${Math.max(0, Math.round((item.endedAt - item.startedAt) / 1000))}s`;
-				const head = `── Round ${item.round} · ${time} · ${took} `;
+				const head = `── ${roundTitle(item.round)} · ${time} · ${took} `;
 				rows.push(style.bold(head + "─".repeat(Math.max(0, w - head.length))));
 				if (item.woken) indent(wrap(`woken by: ${item.woken}`, w - 2), "  ", style.muted);
 				rows.push("");

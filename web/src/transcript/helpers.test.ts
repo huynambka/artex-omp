@@ -1,14 +1,15 @@
 import { describe, expect, test } from "bun:test";
-import { agentsPath, graphPath, parseRoute } from "../paths";
+import { agentsPath, goalsPath, graphPath, parseRoute, tasksPath } from "../paths";
 import { shellCommand, shellResult, toolSubject } from "./Steps";
 
 describe("routes", () => {
-	test("round-trip agent ids through the hash", () => {
-		expect(parseRoute(agentsPath("ArtexWorker5c1cc6G0N2"))).toEqual({ page: "agents", agent: "ArtexWorker5c1cc6G0N2" });
-		expect(parseRoute(agentsPath())).toEqual({ page: "agents", agent: null });
-		expect(parseRoute(graphPath())).toEqual({ page: "graph" });
-		expect(parseRoute("")).toEqual({ page: "graph" });
-		expect(parseRoute(agentsPath("a/b c"))).toEqual({ page: "agents", agent: "a/b c" });
+	test("round-trip tasks and agent ids through the hash; anything else is the task list", () => {
+		expect(parseRoute(agentsPath("t1", "ArtexWorker5c1cc6G0N2"))).toEqual({ page: "agents", task: "t1", agent: "ArtexWorker5c1cc6G0N2" });
+		expect(parseRoute(agentsPath("t1"))).toEqual({ page: "agents", task: "t1", agent: null });
+		expect(parseRoute(agentsPath("t/1", "a/b c"))).toEqual({ page: "agents", task: "t/1", agent: "a/b c" });
+		expect(parseRoute(graphPath("t1"))).toEqual({ page: "graph", task: "t1" });
+		expect(parseRoute(goalsPath("t1"))).toEqual({ page: "goals", task: "t1" });
+		for (const hash of [tasksPath(), "", "#/graph", "#/t/t1", "#/t/t1/nope"]) expect(parseRoute(hash)).toEqual({ page: "tasks" });
 	});
 });
 

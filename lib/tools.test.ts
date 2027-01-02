@@ -3,36 +3,43 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
-import { type GraphStore, MAX_INTENTS_PER_ROUND, openStore } from "./store";
+import { type GraphStore, type ProjectStore, MAX_INTENTS_PER_ROUND, openStore } from "./store";
 import {
 	addHint,
 	answerOperator,
 	askOperator,
+	blockTask,
 	deniedTools,
 	finishIntent,
+	mainOverview,
 	mayUse,
 	nodeDetail,
 	operatorMessage,
 	overview,
+	proveGoal,
 	query,
 	registerGraphTools,
-	resolveGoal,
+	setGoals,
 	submit,
 	TOOL_ACCESS,
 } from "./tools";
 import { WORKER_CONTEXT, workerContext } from "./worker-context";
 
-const opened: Array<{ dir: string; store: GraphStore }> = [];
-function fresh(): GraphStore {
+const opened: Array<{ dir: string; project: ProjectStore }> = [];
+function freshProject(): ProjectStore {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "artex-tools-"));
-	const store = openStore(path.join(dir, "graph.sqlite"));
-	opened.push({ dir, store });
-	store.createGoal("goal");
+	const project = openStore(path.join(dir, "graph.sqlite"));
+	opened.push({ dir, project });
+	return project;
+}
+function fresh(project = freshProject()): GraphStore {
+	const store = project.createTask("goal");
+	store.setSubgoals(["goal"]);
 	return store;
 }
 afterEach(() => {
-	for (const { dir, store } of opened.splice(0)) {
-		store.close();
+	for (const { dir, project } of opened.splice(0)) {
+		project.close();
 		fs.rmSync(dir, { recursive: true, force: true });
 	}
 });
@@ -82,11 +89,11 @@ describe("graph tools permissions", () => {
 		const { run } = workerRun(store);
 		expect(() => submit(store, "explore", { run_token: run.token, kind: "fact", content: "x" })).toThrow(/may not write/);
 		expect(() => submit(store, "artex-planner", { run_token: run.token, kind: "digest", content: "x" })).toThrow(/may not write/);
-		expect(() => resolveGoal(store, "artex-worker", { run_token: run.token, status: "achieved", summary: "s" })).toThrow(/only the planner/);
+		expect(() => blockTask(store, "artex-worker", { run_token: run.token, reason: "s" })).toThrow(/only the planner/);
 		expect(store.getGoal()?.status).toBe("running");
 	});
 
-	test("derived_from must reference nodes of the goal", () => {
+	test("derived_from must reference nodes of the task", () => {
 		const store = fresh();
 		const { run } = workerRun(store);
 		expect(() =>
@@ -102,10 +109,11 @@ describe("graph tools permissions", () => {
 		store.addNode({ kind: "hint", content: "prefer tests", author: "user" });
 		const plannerRun = store.beginRun("planner", 0);
 		const fact = store.yieldsOf(intent.id)[0]!;
-		resolveGoal(store, "artex-planner", { run_token: plannerRun.token, status: "achieved", summary: "done", evidence_ids: [fact.id] });
-		expect(store.getGoal()?.status).toBe("achieved");
-		expect(store.getGoal()?.summary).toBe(`done\nEvidence: ${fact.id}`);
+		const goal = store.subgoals()[0]!;
+		proveGoal(store, "artex-planner", { run_token: plannerRun.token, goal_id: goal.id, reason: "42 files", evidence_ids: [fact.id] });
+		expect(store.getGoal()).toMatchObject({ status: "achieved", summary: "The goal is met.\n1. goal: 42 files" });
 		expect(overview(store)).toContain("prefer tests");
+		expect(overview(store)).toContain(`- #1 [met] ${goal.id}: goal — 42 files (evidence: ${fact.id})`);
 	});
 
 	test("overview tells which runs are active", () => {
@@ -158,6 +166,7 @@ describe("tool rules follow ARTEX PlannerTools / WorkerTools / MainAgentTools", 
 	const planner = { kind: "sub", name: "artex-planner" };
 	const worker = { kind: "sub", name: "artex-worker" };
 	const helper = { kind: "sub", name: "task" };
+	const goals = { kind: "sub", name: "artex-goals" };
 	const ALL = Object.keys(TOOL_ACCESS).sort();
 	const allowed = (caller: { kind: string; name: string }) => ALL.filter(t => mayUse(t, caller));
 
@@ -167,13 +176,14 @@ describe("tool rules follow ARTEX PlannerTools / WorkerTools / MainAgentTools", 
 		);
 		expect(allowed(planner)).toEqual(
 			[
-				"artex_goal_resolve",
+				"artex_goal_prove",
 				"artex_graph_digest",
 				"artex_graph_expand",
 				"artex_graph_overview",
 				"artex_graph_query",
 				"artex_graph_submit",
 				"artex_node_detail",
+				"artex_task_block",
 				"artex_work_kill",
 				"artex_work_steer",
 				"artex_worker_output",
@@ -181,6 +191,7 @@ describe("tool rules follow ARTEX PlannerTools / WorkerTools / MainAgentTools", 
 				"artex_worker_trace",
 			].sort(),
 		);
+		expect(allowed(goals)).toEqual(["artex_goals_set"]);
 		expect(allowed(main)).toEqual(
 			[
 				"artex_add_hint",
@@ -201,19 +212,20 @@ describe("tool rules follow ARTEX PlannerTools / WorkerTools / MainAgentTools", 
 		expect(deniedTools(worker).sort()).toEqual(ALL.filter(t => !allowed(worker).includes(t)));
 	});
 
-	function registered(store: GraphStore) {
+	function registered(project: ProjectStore) {
 		const defs = new Map<string, { execute: (...args: unknown[]) => unknown }>();
 		// Any zod call chains to itself: the schemas are not exercised here.
 		const chain: unknown = new Proxy(() => {}, { get: () => chain, apply: () => chain });
 		const pi = { zod: chain, registerTool: (def: { name: string; execute: (...args: unknown[]) => unknown }) => defs.set(def.name, def) };
-		registerGraphTools(pi as unknown as ExtensionAPI, () => store);
+		registerGraphTools(pi as unknown as ExtensionAPI, () => project);
 		const call = (tool: string, agent: object, params: object = {}) => defs.get(tool)!.execute("call", params, undefined, undefined, { cwd: "/tmp", agent });
 		return { defs, call };
 	}
 
 	test("every registered tool has a rule, and calls are checked whatever the tool list showed", async () => {
-		const store = fresh();
-		const { defs, call } = registered(store);
+		const project = freshProject();
+		const store = fresh(project);
+		const { defs, call } = registered(project);
 		expect([...defs.keys()].sort()).toEqual(ALL);
 		for (const tool of ["artex_graph_overview", "artex_graph_query", "artex_graph_digest", "artex_worker_output"]) {
 			expect(() => call(tool, worker, { intent_id: "x" })).toThrow(`${tool} is not available to the worker`);
@@ -223,9 +235,35 @@ describe("tool rules follow ARTEX PlannerTools / WorkerTools / MainAgentTools", 
 		expect(() => call("artex_add_hint", planner, { text: "x" })).toThrow("is not available to the planner");
 		expect(() => call("artex_graph_submit", main, { run_token: "x", kind: "fact", content: "x" })).toThrow("is not available to the main session");
 		// Allowed calls reach the tool itself.
-		expect(((await call("artex_graph_overview", planner)) as { content: Array<{ text: string }> }).content[0]!.text).toContain("Goal [running]");
+		expect(await textOf(call("artex_graph_overview", main))).toContain("Task #1 [running]");
 		const goalNode = store.goalNode()!;
-		expect(((await call("artex_node_detail", worker, { id: goalNode.id })) as { content: Array<{ text: string }> }).content[0]!.text).toContain(goalNode.id);
+		expect(await textOf(call("artex_node_detail", main, { id: goalNode.id }))).toContain(goalNode.id);
+	});
+
+	const textOf = async (result: unknown) => ((await result) as { content: Array<{ text: string }> }).content[0]!.text;
+
+	test("a subagent reaches only the task it was launched for; the main session picks by id or number", async () => {
+		const project = freshProject();
+		const one = fresh(project);
+		const two = project.createTask("second");
+		two.setSubgoals(["second goal"]);
+		two.beginRun("planner", 0, undefined, "ArtexPlannerTwo");
+		const { call } = registered(project);
+		const plannerTwo = { ...planner, id: "ArtexPlannerTwo" };
+		expect(await textOf(call("artex_graph_overview", plannerTwo, { task: 1 }))).toContain("Task #2 [running]: second");
+		await expect(call("artex_node_detail", plannerTwo, { id: one.goalNode()!.id })).rejects.toThrow(/no node/);
+		await expect(call("artex_graph_overview", { ...planner, id: "stranger" })).rejects.toThrow(/does not belong to an ARTEX task/);
+
+		expect(await textOf(call("artex_node_detail", main, { id: one.goalNode()!.id }))).toContain("goal");
+		await expect(call("artex_node_detail", main, { id: "nope" })).rejects.toThrow("no node nope");
+		await expect(call("artex_graph_digest", main)).rejects.toThrow(/several tasks; pass task: <number>/);
+		await call("artex_add_hint", main, { text: "look here", task: 2 });
+		expect([one, two].map(s => s.listNodes({ kind: "hint" }).length)).toEqual([0, 1]);
+		const both = mainOverview(project, undefined);
+		expect(both).toContain("#2 [running] 0/1 goals · second");
+		expect(both).not.toContain("Counts:");
+		one.setGoalStatus("stopped");
+		expect(mainOverview(project, undefined)).toContain("Task #2 [running]: second");
 	});
 });
 
@@ -263,41 +301,80 @@ describe("worker launch context (ARTEX worker intent projection)", () => {
 		expect(ctx).not.toContain("x".repeat(WORKER_CONTEXT.clip));
 		const orphan = store.addNode({ kind: "intent", author: "planner", status: "pending", content: "fresh direction" });
 		const fallback = workerContext(store, orphan.id);
-		expect(fallback).toContain(`Latest facts of the goal:`);
+		expect(fallback).toContain(`Latest facts of the task:`);
 		expect(fallback.match(/^- fact /gm)).toHaveLength(WORKER_CONTEXT.fallbackFacts);
 		expect(fallback).toContain("User hints (instructions from the user; follow them):\n- (none)");
 	});
 });
 
-describe("goal resolution needs evidence (ARTEX prove_goal)", () => {
-	function scene() {
-		const store = fresh();
+describe("meeting goals needs evidence (ARTEX prove_goal)", () => {
+	function scene(goals = ["goal"]) {
+		const store = freshProject().createTask("main");
+		store.setSubgoals(goals);
 		const { intent, run } = workerRun(store);
 		submit(store, "artex-worker", { run_token: run.token, kind: "fact", content: "Inferred guess.\nConfidence: inferred" });
 		submit(store, "artex-worker", { run_token: run.token, kind: "fact", content: "Seen it.\nConfidence: observed" });
 		const [inferred, observed] = store.listNodes({ kind: "fact" });
 		const engineNote = store.addNode({ kind: "fact", author: "engine", content: "[failed] worker exited" }, [{ from: intent.id, to: "$self", kind: "yields" }]);
-		const planner = store.beginRun("planner", 0);
-		const resolve = (status: "achieved" | "blocked", evidence_ids?: string[]) =>
-			resolveGoal(store, "artex-planner", { run_token: planner.token, status, summary: "s", evidence_ids });
-		return { store, intent, inferred: inferred!, observed: observed!, engineNote, resolve };
+		const run_token = store.beginRun("planner", 0).token;
+		const prove = (evidence_ids: string[], goal = store.subgoals()[0]!.id) =>
+			proveGoal(store, "artex-planner", { run_token, goal_id: goal, reason: "answer", evidence_ids });
+		return { store, intent, inferred: inferred!, observed: observed!, engineNote, prove, run_token };
 	}
 
-	test("achieved without evidence, with only weak evidence, or citing a non-fact is refused", () => {
-		const { store, intent, inferred, engineNote, resolve } = scene();
-		expect(() => resolve("achieved")).toThrow(/needs evidence_ids/);
-		expect(() => resolve("achieved", [inferred.id, engineNote.id])).toThrow(/at least one observed worker fact/);
-		expect(() => resolve("achieved", [intent.id])).toThrow(/is not a fact of this goal/);
+	test("no evidence, only weak evidence, or a non-fact is refused", () => {
+		const { store, intent, inferred, engineNote, prove } = scene();
+		expect(() => prove([])).toThrow(/evidence_ids is required/);
+		expect(() => prove([inferred.id, engineNote.id])).toThrow(/at least one observed worker fact/);
+		expect(() => prove([intent.id])).toThrow(/is not a fact of this task/);
+		expect(() => prove([intent.id], intent.id)).toThrow(/no goal/);
 		expect(store.getGoal()?.status).toBe("running");
 	});
 
-	test("an observed worker fact proves it; blocked needs none", () => {
-		const a = scene();
-		a.resolve("achieved", [a.inferred.id, a.observed.id]);
-		expect(a.store.getGoal()?.status).toBe("achieved");
-		const b = scene();
-		b.resolve("blocked");
-		expect(b.store.getGoal()?.status).toBe("blocked");
+	test("an observed worker fact proves one goal; the last one achieves the task; blocking keeps what is met", () => {
+		const { store, inferred, observed, prove, run_token } = scene(["a", "b"]);
+		const [a, b] = store.subgoals();
+		expect(prove([inferred.id, observed.id], a!.id)).toBe("ok: goal #1 met; 1 still open");
+		expect(() => prove([observed.id], a!.id)).toThrow(/already met/);
+		expect(nodeDetail(store, a!.id)).toContain(`proven by: fact ${observed.id}`);
+		expect(nodeDetail(store, a!.id)).toContain("Result: answer");
+		expect(store.getGoal()?.status).toBe("running");
+		prove([observed.id], b!.id);
+		expect(store.getGoal()?.status).toBe("achieved");
+		expect(() => blockTask(store, "artex-planner", { run_token, reason: "late" })).toThrow(/the task is achieved/);
+
+		const other = scene(["a", "b"]);
+		other.prove([other.observed.id]);
+		blockTask(other.store, "artex-planner", { run_token: other.run_token, reason: "no way" });
+		expect(other.store.getGoal()).toMatchObject({ status: "blocked", summary: "no way" });
+		expect(other.store.subgoals().map(g => g.status)).toEqual(["met", "open"]);
+	});
+
+	test("the decomposer submits once, without blanks or repeats; the planner cannot", () => {
+		const store = freshProject().createTask("main");
+		store.addSubgoal("Count the files", "user");
+		const run_token = store.beginRun("planner", 0).token;
+		expect(() => setGoals(store, "artex-planner", { run_token, goals: ["x"] })).toThrow(/only the goal decomposer/);
+		expect(() => setGoals(store, "artex-goals", { run_token, goals: ["  "] })).toThrow(/at least one non-empty goal/);
+		setGoals(store, "artex-goals", { run_token, goals: [" New one ", "count the files.", "new  one"] });
+		expect(store.subgoals().map(g => g.content)).toEqual(["Count the files", "New one"]);
+		expect(store.getGoal()?.decomposed_at).not.toBeNull();
+		expect(() => setGoals(store, "artex-goals", { run_token, goals: ["again"] })).toThrow(/already submitted/);
+	});
+
+	test("an intent names the open goal it serves when several are open", () => {
+		const { store, observed, prove, run_token } = scene(["a", "b"]);
+		const add = (content: string, goal_id?: string) => submit(store, "artex-planner", { run_token, kind: "intent", content, goal_id });
+		const [a, b] = store.subgoals();
+		expect(() => add("one")).toThrow(/goal_id is required/);
+		add("one", a!.id);
+		const one = store.listNodes({ kind: "intent" }).find(n => n.content === "one")!;
+		expect(store.edgesOf(one.id)).toMatchObject([{ from_id: a!.id, kind: "spawns" }]);
+		prove([observed.id], a!.id);
+		expect(() => add("two", a!.id)).toThrow(/is not an open goal/);
+		expect(add("two")).toStartWith("ok: intent");
+		prove([observed.id], b!.id);
+		expect(() => add("three")).toThrow(/every goal of this task is met/);
 	});
 });
 
@@ -309,7 +386,7 @@ describe("asking the operator", () => {
 		await Bun.sleep(20);
 		const [question] = store.openQuestions();
 		expect(question).toMatchObject({ intent_id: intent.id, question: "OTP code?", closed_at: null });
-		const message = operatorMessage(question!, intent);
+		const message = operatorMessage(question!, intent, store.getGoal()!);
 		expect(message).toContain(`Question id: ${question!.id}`);
 		expect(message).toContain("Do not answer it yourself");
 		expect(() => answerOperator(store, { kind: "sub", name: "artex-planner" }, { question_id: question!.id, answer: "1" })).toThrow(/only the main session/);
